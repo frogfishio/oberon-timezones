@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.0.1
+
+- Works with every later 1.x of `@oberon/datetime` and of the standard library. 1.0.0 asked for exactly 1.0.0, so a project could not take a newer
+  one. The code has not changed.
+- README: a sentence about the tests that this repository does not show is gone.
+
 ## 1.0.0
 
 - The first version.

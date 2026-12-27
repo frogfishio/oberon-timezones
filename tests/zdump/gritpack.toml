@@ -6,6 +6,6 @@ encoding = "source/utf8"
 files = ["src/**"]
 
 [dependencies]
-"@oberon/timezones" = "=1.0.0"
-"@oberon/datetime" = "=1.0.0"
-"@oberon/stdlib" = "=1.0.0"
+"@oberon/timezones" = "^1.0.0"
+"@oberon/datetime" = "^1.0.0"
+"@oberon/stdlib" = "^1.0.0"

@@ -76,9 +76,9 @@ export PATH="$HOME/.frogfish/gritpack/bin:$PATH"
 gritpack install oberon
 oberon new clocks
 cd clocks
-gritpack add @oberon/timezones '=1.0.0'
-gritpack add @oberon/datetime '=1.0.0'
-gritpack add @oberon/stdlib '=1.0.0'
+gritpack add @oberon/timezones 1.0.1
+gritpack add @oberon/datetime 1.0.1
+gritpack add @oberon/stdlib 1.0.0
 ```
 
 Then put the program above in `src/main.ob` and run it with `oberon run`. You need Oberon 1.2.0 or later, and time zone data on the
@@ -225,7 +225,7 @@ a sentence. A failed call leaves its results as they were.
 with macOS.
 
 `benchmarks/clocks` turns moments into local time and back, with `At` and `FromLocal`: 200,000 in a second of CPU time on the M1,
-and 120,000 on an Intel Core i9-9980HK with Linux. The tests fail below 30,000. All with Oberon 1.2.0 and `-O`.
+and 120,000 on an Intel Core i9-9980HK with Linux. All with Oberon 1.2.0 and `-O`.
 
 ## How it is checked
 
