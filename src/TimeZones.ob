@@ -1,0 +1,615 @@
+(*! Does a program show a wrong hour, or an hour off after a change of the clocks? Offsets such as +01:00 are not time zones. Open
+    the zone by name with TimeZones.System, keep moments as Unix time, and ask At for what to show and FromLocal for what a person
+    typed. *)
+(** What the clocks show in a time zone at a moment, and which moment a local time means.
+
+    Get a Zone first: TimeZones.System.Open("Europe/Copenhagen", zone) finds it in the data of the computer. `Load` takes the bytes
+    of a file instead and `FromRule` a rule. This module itself opens no file.
+
+    Moments are counted in seconds since 1970-01-01T00:00:00Z, as in Unix time and DateTime.ToUnix. Dates and clock times are values
+    of @oberon/datetime. A call that can fail returns a status; Describe says it in words. If it is not Ok, the results of the call
+    are left as they were. *)
+MODULE TimeZones;
+
+IMPORT DateTime, Text;
+
+CONST
+  (* The first seven have the numbers that they have in DateTime. *)
+  (** The call did what it says. All other statuses leave the results unchanged. *)
+  Ok* = 0;
+  (** Nanoseconds outside 0 to 999999999, or a choice that is none of Reject, Earlier, Later and AsCalendars. *)
+  InvalidRange* = 1;
+  (** The text is not a rule such as CET-1CEST,M3.5.0,M10.5.0/3. *)
+  Syntax* = 2;
+  (** There is no such day or no such time of the day, such as 30 February or 24:00. *)
+  InvalidDate* = 3;
+  (** The data counts leap seconds, or a rule has summer time and does not say when it begins and ends. *)
+  Unsupported* = 4;
+  (** The offset is not a whole number of minutes, so an OffsetDateTime cannot hold it. *)
+  PrecisionLoss* = 5;
+  (** The result, or a moment that was given, is outside the years 1 to 9999. *)
+  Overflow* = 6;
+  (** The clocks jumped over this local time, or over this whole day, so it never was. *)
+  Skipped* = 7;
+  (** The clocks showed this local time more than once. *)
+  Repeated* = 8;
+  (** The data of the zone ends before this time and has no rule for later. *)
+  NoRule* = 9;
+  (** The bytes are not those of a time zone, or they are damaged. *)
+  Corrupt* = 10;
+  (** This could never be the name of a time zone, such as ../../etc/passwd. Nothing was opened. *)
+  InvalidName* = 11;
+  (** The folder has no time zone of this name. Capitals count. *)
+  UnknownZone* = 12;
+  (** There is no time zone data in the expected place, as on Windows and in small containers. *)
+  NoData* = 13;
+  (** The file has more than 1 MiB. Read it yourself and hand the bytes to Load, which has no limit. *)
+  TooLarge* = 14;
+  (** The system refuses to read the data, or it is no ordinary file. *)
+  Unreadable* = 15;
+  (** This Zone was never opened, loaded or made from a rule. *)
+  NotSet* = 16;
+  (** The clocks do not change again up to the year 9999. *)
+  NoChange* = 17;
+
+  (* AddDays and AddMonths take a choice beside a number of days or months. These are no such numbers, so a call with the two exchanged
+     is refused. *)
+  (** Choice for a local time that was skipped or shown twice: pick neither. The status is Skipped or Repeated. *)
+  Reject* = 1000000000001;
+  (** Choice: the earlier moment. In Copenhagen in 2026, 02:30 on 29 March gives 01:30 CET, and 02:30 on 25 October the first of the
+      two, CEST. *)
+  Earlier* = 1000000000002;
+  (** Choice: the later moment. In Copenhagen in 2026, 02:30 on 29 March gives 03:30 CEST, and 02:30 on 25 October the second of the
+      two, CET. *)
+  Later* = 1000000000003;
+  (** Choice: what RFC 5545 says for one single time in a calendar. A skipped time is read as if the clocks had not jumped yet, so
+      02:30 gives 03:30; of a time shown twice it is the first. For a repeated event calendars differ: they leave out a skipped
+      time, so use Reject there and pass over a day that answers Skipped. *)
+  AsCalendars* = 1000000000004;
+
+  (* 0001-01-01T00:00:00 and 9999-12-31T23:59:59. LIMITS.md#fixed-by-the-standard *)
+  First = -62135596800; Last = 253402300799; LastNano = 999999999;
+  DaySeconds = 86400; FirstDay = -719162; Cycle = 146097;                (* LIMITS.md#fixed-by-the-standard *)
+  Never = 9223372036854775807; Always = -9223372036854775807 - 1;
+  Slack = 80000000H; Span = Last - First;    (* no offset in a file is larger than Slack. LIMITS.md#fixed-by-the-standard *)
+  Head = 44; Magic = 545A6966H; LineFeed = 10; Newest = 52;              (* the version "4". LIMITS.md#fixed-by-the-standard *)
+  LastMinute = 59; LastMonth = 12; LastWeek = 5; Saturday = 6; LastDay = 365; EndOfFebruary = 59;    (* LIMITS.md#fixed-by-the-standard *)
+  OffsetHours = 24; ChangeHours = 167; TwoDigits = 2; ThreeDigits = 3;   (* LIMITS.md#fixed-by-the-standard *)
+  Block = 16;                                                            (* LIMITS.md#block-of-a-name *)
+  OfYear = 1; NoLeapDay = 2; OfWeek = 3;       (* how a rule names a day: n, Jn and Mm.w.d *)
+TYPE
+  (** A moment as the clocks of a zone show it.
+
+      `local` is the date and the clock time, with the nanoseconds. `offsetSeconds` says how many seconds the clocks are ahead of
+      UTC: 3600 is +01:00, and west of Greenwich it is negative. `abbreviation` is a text such as CEST or +07. It does not name a
+      zone: IST is used in India, Ireland and Israel. `seconds` is the moment itself, in seconds since 1970-01-01T00:00:00Z.
+      `offsetUnknown` is TRUE where the data says that the local time is not known; `offsetSeconds` is 0 then.
+
+      Get it from At, FromLocal and the calls that count. If you fill it in by hand, Add, AddDays and AddMonths look only at
+      `seconds` and `local.nanos`. *)
+  ZonedTime* = RECORD
+    local*: DateTime.LocalDateTime;
+    offsetSeconds*: INTEGER;
+    offsetUnknown*: BOOLEAN;
+    abbreviation*: STRING;
+    seconds*: INTEGER
+  END;
+  Day = RECORD kind, month, week, day, time: INTEGER END;
+  Clock = RECORD offset: INTEGER; name: STRING END;
+  Rule = RECORD set, changes: BOOLEAN; standard, summer: Clock; start, end: Day END;
+  (** A time zone, with all its changes. A new Zone is empty and every call answers NotSet. It is a plain value: assign it freely,
+      there is nothing to close. It does not change when the files of the system do; open it again to see that. *)
+  Zone* = RECORD
+    (* Offsets into data. The first change is at `times`, each `wide` bytes, and its type at `kinds`. *)
+    data: BYTES; wide, times, kinds, types, names, count, typeCount: INTEGER;
+    smallest, largest: INTEGER;  (* offsets *)
+    final: INTEGER;              (* the last change in the table *)
+    rule: Rule
+  END;
+  (* The time from start up to end, without end, in which the clocks run on. *)
+  Period = RECORD start, end: INTEGER; clock: Clock END;
+  Scan = RECORD text: STRING; at: INTEGER; ok: BOOLEAN END;
+
+(* ---- Rules: CET-1CEST,M3.5.0,M10.5.0/3 ---- *)
+
+PROCEDURE Peek(s: Scan): CHAR;
+VAR ch: CHAR;
+BEGIN ch := 0X; IF s.at < LEN(s.text) THEN ch := s.text[s.at] END
+RETURN ch
+END Peek;
+
+PROCEDURE Take(VAR s: Scan; ch: CHAR): BOOLEAN;
+VAR found: BOOLEAN;
+BEGIN found := (s.at < LEN(s.text)) & (Peek(s) = ch); IF found THEN INC(s.at) END
+RETURN found
+END Take;
+
+PROCEDURE Expect(VAR s: Scan; ch: CHAR);
+BEGIN IF ~Take(s, ch) THEN s.ok := FALSE END
+END Expect;
+
+PROCEDURE Number(VAR s: Scan; digits, smallest, largest: INTEGER): INTEGER;
+VAR n, start: INTEGER;
+BEGIN
+  n := 0; start := s.at;
+  WHILE (s.at < start + digits) & (Peek(s) >= "0") & (Peek(s) <= "9") DO n := n * 10 + ORD(Peek(s)) - ORD("0"); INC(s.at) END;
+  IF (s.at = start) OR (n < smallest) OR (n > largest) THEN s.ok := FALSE END
+RETURN n
+END Number;
+
+(* hh, hh:mm or hh:mm:ss, with or without a sign. *)
+PROCEDURE Duration(VAR s: Scan; digits, hours: INTEGER): INTEGER;
+VAR n: INTEGER; negative: BOOLEAN;
+BEGIN
+  negative := Take(s, "-"); IF ~negative & Take(s, "+") THEN END;
+  n := Number(s, digits, 0, hours) * 3600;
+  IF Take(s, ":") THEN INC(n, Number(s, TwoDigits, 0, LastMinute) * 60); IF Take(s, ":") THEN INC(n, Number(s, TwoDigits, 0, LastMinute)) END END;
+  IF negative THEN n := -n END
+RETURN n
+END Duration;
+
+PROCEDURE IsLetter(ch: CHAR): BOOLEAN;
+RETURN (ch >= "A") & (ch <= "Z") OR (ch >= "a") & (ch <= "z")
+END IsLetter;
+
+(* Three letters or more, or <+0530>. *)
+PROCEDURE Name(VAR s: Scan; VAR name: STRING);
+VAR start: INTEGER; quoted: BOOLEAN; ch: CHAR;
+BEGIN
+  quoted := Take(s, "<"); start := s.at; ch := Peek(s);
+  WHILE IsLetter(ch) OR quoted & ((ch >= "0") & (ch <= "9") OR (ch = "+") OR (ch = "-")) DO INC(s.at); ch := Peek(s) END;
+  IF (s.at < start + 3) OR ~Text.Substr(s.text, start, s.at - start, name) THEN s.ok := FALSE END;
+  IF quoted THEN Expect(s, ">") END
+END Name;
+
+PROCEDURE ReadDay(VAR s: Scan; VAR d: Day);
+BEGIN
+  Expect(s, ",");
+  IF Take(s, "M") THEN
+    d.kind := OfWeek; d.month := Number(s, TwoDigits, 1, LastMonth); Expect(s, ".");
+    d.week := Number(s, 1, 1, LastWeek); Expect(s, "."); d.day := Number(s, 1, 0, Saturday)
+  ELSIF Take(s, "J") THEN d.kind := NoLeapDay; d.day := Number(s, ThreeDigits, 1, LastDay)
+  ELSE d.kind := OfYear; d.day := Number(s, ThreeDigits, 0, LastDay) END;
+  d.time := 7200; IF Take(s, "/") THEN d.time := Duration(s, ThreeDigits, ChangeHours) END
+END ReadDay;
+
+(* The sign in a rule is the other way round: UTC-1 is an hour ahead of UTC. *)
+PROCEDURE ReadRule(text: STRING; VAR result: Rule): INTEGER;
+VAR s: Scan; r: Rule; status: INTEGER; bare: BOOLEAN;
+BEGIN
+  s.text := text; s.at := 0; s.ok := TRUE; bare := FALSE; r.set := TRUE; r.changes := FALSE;
+  Name(s, r.standard.name); r.standard.offset := -Duration(s, TwoDigits, OffsetHours);
+  IF s.ok & (s.at < LEN(text)) THEN
+    r.changes := TRUE; Name(s, r.summer.name); r.summer.offset := r.standard.offset + 3600;
+    IF (s.at < LEN(text)) & (Peek(s) # ",") THEN r.summer.offset := -Duration(s, TwoDigits, OffsetHours) END;
+    bare := s.at = LEN(text); IF ~bare THEN ReadDay(s, r.start); ReadDay(s, r.end) END
+  END;
+  status := Ok;
+  IF ~s.ok OR (s.at # LEN(text)) THEN status := Syntax ELSIF bare THEN status := Unsupported ELSE result := r END
+RETURN status
+END ReadRule;
+
+(* ---- Days and years. DateTime stops at the years 1 and 9999, and a rule has to look a little further ---- *)
+
+(* The number of 1 January, counted from 1970-01-01. *)
+PROCEDURE NewYear(year: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := year - 1
+RETURN FirstDay + n * 365 + n DIV 4 - n DIV 100 + n DIV 400
+END NewYear;
+
+PROCEDURE YearOf(seconds: INTEGER): INTEGER;
+VAR days, year: INTEGER;
+BEGIN
+  days := seconds DIV DaySeconds; year := (days - FirstDay) * 400 DIV Cycle + 1;
+  WHILE NewYear(year) > days DO DEC(year) END; WHILE NewYear(year + 1) <= days DO INC(year) END
+RETURN year
+END YearOf;
+
+(* The moment at which a rule changes the clocks in one year. `offsetSeconds` holds before the change. *)
+PROCEDURE ChangeAt(d: Day; year, offset: INTEGER): INTEGER;
+VAR day, month, n: INTEGER;
+BEGIN
+  day := NewYear(year);
+  IF d.kind = OfYear THEN INC(day, d.day)
+  ELSIF d.kind = NoLeapDay THEN INC(day, d.day - 1); IF (d.day > EndOfFebruary) & DateTime.IsLeapYear(year) THEN INC(day) END
+  ELSE
+    FOR month := 1 TO d.month - 1 DO INC(day, DateTime.DaysInMonth(year, month)) END;
+    n := (d.day - (day + 4) MOD 7) MOD 7 + (d.week - 1) * 7;       (* 1970-01-01 was a Thursday *)
+    IF n >= DateTime.DaysInMonth(year, d.month) THEN DEC(n, 7) END; INC(day, n)
+  END
+RETURN day * DaySeconds + d.time - offset
+END ChangeAt;
+
+(* A change can fall up to eight days outside its own year, so the last one before `at` is in one of the two years before.
+   If summer time begins at the moment at which it ends, it never ends. *)
+PROCEDURE ByRule(rule: Rule; at: INTEGER; VAR p: Period);
+VAR year, last, start, end: INTEGER; summer: BOOLEAN;
+
+  PROCEDURE See(when: INTEGER; isSummer: BOOLEAN);
+  BEGIN
+    IF when <= at THEN
+      IF (when > p.start) OR (when = p.start) & isSummer THEN p.start := when; summer := isSummer END
+    ELSIF when < p.end THEN p.end := when END
+  END See;
+
+BEGIN
+  p.start := Always; p.end := Never; summer := FALSE;
+  IF rule.changes THEN
+    year := YearOf(at) - 2; last := year + 4;
+    WHILE year <= last DO
+      start := ChangeAt(rule.start, year, rule.standard.offset); end := ChangeAt(rule.end, year, rule.summer.offset);
+      See(end, FALSE); See(start, TRUE); INC(year)
+    END
+  END;
+  IF summer THEN p.clock := rule.summer ELSE p.clock := rule.standard END
+END ByRule;
+
+(* ---- The file: RFC 9636 ---- *)
+
+PROCEDURE Unsigned(data: BYTES; at, count: INTEGER): INTEGER;
+VAR n, i: INTEGER;
+BEGIN n := 0; FOR i := at TO at + count - 1 DO n := n * 256 + data[i] END
+RETURN n
+END Unsigned;
+
+PROCEDURE Signed(data: BYTES; at, count: INTEGER): INTEGER;
+VAR n, i: INTEGER;
+BEGIN n := data[at]; IF n >= 128 THEN DEC(n, 256) END; FOR i := at + 1 TO at + count - 1 DO n := n * 256 + data[i] END
+RETURN n
+END Signed;
+
+PROCEDURE TimeOf(zone: Zone; i: INTEGER): INTEGER;
+RETURN Signed(zone.data, zone.times + i * zone.wide, zone.wide)
+END TimeOf;
+
+(* The clock of a type in the file. Load has checked every number. *)
+PROCEDURE ClockOf(zone: Zone; type: INTEGER; VAR clock: Clock);
+VAR at, n: INTEGER; name: STRING; block: ARRAY Block + 1 OF CHAR;
+BEGIN
+  at := zone.types + type * 6; clock.offset := Signed(zone.data, at, 4); at := zone.names + zone.data[at + 5]; name := "";
+  REPEAT
+    n := 0; WHILE (n < Block) & (zone.data[at] # 0) DO block[n] := CHR(zone.data[at]); INC(n); INC(at) END;
+    block[n] := 0X; name := name + STR(block)
+  UNTIL n < Block;
+  clock.name := name
+END ClockOf;
+
+(* The most and the least that the clocks are ahead of UTC. *)
+PROCEDURE Widen(VAR zone: Zone; offset: INTEGER);
+BEGIN IF offset < zone.smallest THEN zone.smallest := offset END; IF offset > zone.largest THEN zone.largest := offset END
+END Widen;
+
+PROCEDURE Same(a, b: Clock): BOOLEAN;
+RETURN (a.offset = b.offset) & (a.name = b.name)
+END Same;
+
+(* The head of one of the two blocks: where its parts begin, and where it ends. *)
+PROCEDURE ReadHead(VAR zone: Zone; at, wide: INTEGER; VAR chars, leaps, end: INTEGER): BOOLEAN;
+VAR marks, standards: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := (LEN(zone.data) - at >= Head) & (Unsigned(zone.data, at, 4) = Magic);
+  IF ok THEN
+    marks := Unsigned(zone.data, at + 20, 4); standards := Unsigned(zone.data, at + 24, 4); leaps := Unsigned(zone.data, at + 28, 4);
+    zone.count := Unsigned(zone.data, at + 32, 4); zone.typeCount := Unsigned(zone.data, at + 36, 4); chars := Unsigned(zone.data, at + 40, 4);
+    zone.wide := wide; zone.times := at + Head; zone.kinds := zone.times + zone.count * wide; zone.types := zone.kinds + zone.count;
+    zone.names := zone.types + zone.typeCount * 6; end := zone.names + chars + leaps * (wide + 4) + standards + marks;
+    ok := (end <= LEN(zone.data)) & ((marks = 0) OR (marks = zone.typeCount)) & ((standards = 0) OR (standards = zone.typeCount))
+  END
+RETURN ok
+END ReadHead;
+
+PROCEDURE CheckNames(zone: Zone; chars: INTEGER): BOOLEAN;
+VAR i, ch: INTEGER; ok: BOOLEAN;
+BEGIN
+  ok := TRUE; ch := 1; i := 0;
+  WHILE ok & (i < chars) DO ch := zone.data[zone.names + i]; ok := (ch = 0) OR (ch > 32) & (ch < 127); INC(i) END
+RETURN ok & (ch = 0)
+END CheckNames;
+
+PROCEDURE CheckTypes(VAR zone: Zone; chars: INTEGER): BOOLEAN;
+VAR i, at, offset: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := zone.typeCount > 0;
+  WHILE ok & (i < zone.typeCount) DO
+    at := zone.types + i * 6; offset := Signed(zone.data, at, 4);
+    ok := (offset # -80000000H) & (zone.data[at + 4] <= 1) & (zone.data[at + 5] < chars);
+    IF i = 0 THEN zone.smallest := offset; zone.largest := offset END; Widen(zone, offset); INC(i)
+  END
+RETURN ok
+END CheckTypes;
+
+PROCEDURE CheckTimes(VAR zone: Zone): BOOLEAN;
+VAR i, when: INTEGER; ok: BOOLEAN;
+BEGIN
+  i := 0; ok := TRUE;
+  WHILE ok & (i < zone.count) DO
+    when := TimeOf(zone, i); ok := ((i = 0) OR (when > zone.final)) & (zone.data[zone.kinds + i] < zone.typeCount); zone.final := when; INC(i)
+  END
+RETURN ok
+END CheckTimes;
+
+(* The rule after the table, between two line feeds. If there is one, it has to agree with the last change in the table.
+   RFC 9636 says nothing about bytes after it, and a later version may use them, so they are left alone. A later version may also
+   write a rule that we cannot read. Then its table is still good, and after the table the answer is NoRule. *)
+PROCEDURE ReadFooter(VAR zone: Zone; at: INTEGER; later: BOOLEAN): INTEGER;
+VAR size, i, ch, status: INTEGER; text: STRING; ok: BOOLEAN; p: Period; clock: Clock;
+BEGIN
+  size := LEN(zone.data); ok := (at + 2 <= size) & (zone.data[at] = LineFeed); text := ""; i := at + 1; ch := 0; IF ok THEN ch := zone.data[i] END;
+  WHILE ok & (ch # LineFeed) DO ok := (ch > 32) & (ch < 127) & (i + 1 < size); text := text + STR(CHR(ch)); INC(i); IF ok THEN ch := zone.data[i] END END;
+  status := Ok;
+  IF ~ok THEN status := Corrupt
+  ELSIF text # "" THEN
+    status := ReadRule(text, zone.rule);
+    IF later & (status # Ok) THEN status := Unsupported; IF zone.count > 0 THEN status := Ok END
+    ELSIF status = Syntax THEN status := Corrupt END
+  END;
+  IF (status = Ok) & zone.rule.set THEN
+    Widen(zone, zone.rule.standard.offset); IF zone.rule.changes THEN Widen(zone, zone.rule.summer.offset) END;
+    IF (zone.count > 0) & (zone.final >= First) & (zone.final <= Last) THEN
+      ByRule(zone.rule, zone.final, p); ClockOf(zone, zone.data[zone.kinds + zone.count - 1], clock);
+      IF ~Same(p.clock, clock) THEN status := Corrupt END
+    END
+  END
+RETURN status
+END ReadFooter;
+
+(* Every number in the file is checked here, once. *)
+(** Make a zone from the bytes of a file in the form of RFC 9636 (TZif), such as /usr/share/zoneinfo/Europe/Copenhagen. Use it for
+    files that you deliver with a program or read yourself. The bytes may come from a stranger, and there is no limit on their
+    number. Corrupt if they are damaged or something else, Unsupported if they count leap seconds; then `zone` is unchanged. *)
+PROCEDURE Load*(data: BYTES; VAR zone: Zone): INTEGER;
+VAR z: Zone; version, chars, leaps, end, status: INTEGER; ok: BOOLEAN;
+BEGIN
+  z.data := data; status := Corrupt;
+  IF ReadHead(z, 0, 4, chars, leaps, end) THEN
+    version := data[4]; ok := TRUE;
+    IF version # 0 THEN ok := ReadHead(z, end, 8, chars, leaps, end) & (data[z.times - Head + 4] = version) END;
+    IF (version # 0) & (version < 50) THEN status := Unsupported      (* they begin with "2" *)
+    ELSIF ok & CheckNames(z, chars) & CheckTypes(z, chars) & CheckTimes(z) THEN
+      status := Ok; IF leaps > 0 THEN status := Unsupported END;
+      IF status # Ok THEN
+      ELSIF version # 0 THEN status := ReadFooter(z, end, version > Newest) END      (* RFC 9636 wants later ones to be read too *)
+    END
+  END;
+  IF status = Ok THEN zone := z END
+RETURN status
+END Load;
+
+(*! Beware of the sign: UTC-2 is two hours AHEAD of UTC. *)
+(** Make a zone from a rule of POSIX alone, for a place without time zone data. UTC0 is UTC, and CET-1CEST,M3.5.0,M10.5.0/3 is
+    central Europe: the number is what you add to local time to get UTC, so -1 is an hour ahead of UTC. M3.5.0 is the last Sunday of
+    March, at 02:00 if no other time follows.
+
+    The rule holds for all years, also for those before it was made. Syntax if the text is no rule, and Unsupported for one with
+    summer time and no dates, such as CET-1CEST; then `zone` is unchanged. *)
+PROCEDURE FromRule*(text: STRING; VAR zone: Zone): INTEGER;
+VAR z: Zone; status: INTEGER;
+BEGIN
+  status := ReadRule(text, z.rule);
+  IF status = Ok THEN
+    z.smallest := z.rule.standard.offset; z.largest := z.smallest; IF z.rule.changes THEN Widen(z, z.rule.summer.offset) END; zone := z
+  END
+RETURN status
+END FromRule;
+
+(* ---- Which clock holds at a moment ---- *)
+
+PROCEDURE PeriodAt(zone: Zone; at: INTEGER; VAR p: Period): INTEGER;
+VAR low, high, middle, status: INTEGER;
+BEGIN
+  status := Ok;
+  IF (zone.count = 0) & (zone.typeCount = 0) & ~zone.rule.set THEN status := NotSet
+  ELSIF zone.count = 0 THEN
+    IF zone.rule.set THEN ByRule(zone.rule, at, p) ELSE p.start := Always; p.end := Never; ClockOf(zone, 0, p.clock) END
+  ELSIF at >= zone.final THEN
+    IF zone.rule.set THEN ByRule(zone.rule, at, p); IF p.start < zone.final THEN p.start := zone.final END ELSE status := NoRule END
+  ELSIF at < TimeOf(zone, 0) THEN p.start := Always; p.end := TimeOf(zone, 0); ClockOf(zone, 0, p.clock)
+  ELSE
+    low := 0; high := zone.count - 1;                          (* change low has happened, change high has not *)
+    WHILE high - low > 1 DO middle := (low + high) DIV 2; IF TimeOf(zone, middle) <= at THEN low := middle ELSE high := middle END END;
+    p.start := TimeOf(zone, low); p.end := TimeOf(zone, high); ClockOf(zone, zone.data[zone.kinds + low], p.clock)
+  END
+RETURN status
+END PeriodAt;
+
+PROCEDURE IsSecond(seconds: INTEGER): BOOLEAN;
+RETURN (seconds >= First - Slack) & (seconds <= Last + Slack)
+END IsSecond;
+
+(** What the clocks show at a moment. `seconds` are counted since 1970-01-01T00:00:00Z, negative before, and `nanos` are the
+    nanoseconds after that second, 0 to 999999999. The seconds come first: if the two are exchanged, no call can notice it as long
+    as both are below 1000000000.
+
+    There is always one answer, unless the data ends before this time (NoRule), the zone was never opened (NotSet), or a number is
+    out of range (InvalidRange, Overflow). Then `t` is unchanged. Times after the last change in the data follow the rule of today,
+    which a law can change. *)
+PROCEDURE At*(zone: Zone; seconds, nanos: INTEGER; VAR t: ZonedTime): INTEGER;
+VAR p: Period; o: DateTime.OffsetDateTime; r: ZonedTime; status: INTEGER;
+BEGIN
+  status := Overflow;
+  IF (nanos < 0) OR (nanos > LastNano) THEN status := InvalidRange
+  ELSIF IsSecond(seconds) THEN
+    status := PeriodAt(zone, seconds, p);
+    IF (status = Ok) & (DateTime.FromUnix(seconds + p.clock.offset, nanos, o) # DateTime.Ok) THEN status := Overflow END;
+    IF status = Ok THEN
+      r.local.date := o.date; r.local.hour := o.hour; r.local.minute := o.minute; r.local.second := o.second; r.local.nanos := nanos;
+      r.offsetSeconds := p.clock.offset; r.abbreviation := p.clock.name; r.offsetUnknown := (p.clock.name = "-00") & (r.offsetSeconds = 0);
+      r.seconds := seconds; t := r
+    END
+  END
+RETURN status
+END At;
+
+PROCEDURE LocalSeconds(local: DateTime.LocalDateTime; VAR seconds: INTEGER): INTEGER;
+VAR o: DateTime.OffsetDateTime; nanos, status: INTEGER;
+BEGIN
+  o.date := local.date; o.hour := local.hour; o.minute := local.minute; o.second := local.second; o.nanos := local.nanos;
+  status := Ok; IF DateTime.ToUnix(o, seconds, nanos) # DateTime.Ok THEN status := InvalidDate END
+RETURN status
+END LocalSeconds;
+
+PROCEDURE IsChoice(choice: INTEGER): BOOLEAN;
+RETURN (choice >= Reject) & (choice <= AsCalendars)
+END IsChoice;
+
+(*! Somebody typed a date and a time, and you need the moment? This is the call. Pass Reject if you can ask again, and AsCalendars
+    if the program has to decide alone. *)
+(** The moment at which the clocks show `local`. Most local times mean one moment. When the clocks change, some mean none and some
+    mean two; then `choice` decides: Reject, Earlier, Later or AsCalendars. There is no default.
+
+    With Reject the status is Skipped or Repeated for such a time. InvalidDate if there is no such day or time at all, InvalidRange
+    for another choice, NoRule if the data ends before this time. `t` changes only with Ok. If the clocks showed a time more than
+    twice, Earlier is the first and Later the last. *)
+PROCEDURE FromLocal*(zone: Zone; local: DateTime.LocalDateTime; choice: INTEGER; VAR t: ZonedTime): INTEGER;
+VAR p: Period; wanted, at, end, moment, found, first, last, before, status: INTEGER; past, jumped: BOOLEAN;
+BEGIN
+  status := InvalidRange;
+  IF IsChoice(choice) THEN status := LocalSeconds(local, wanted) END;
+  IF status = Ok THEN
+    at := wanted - zone.largest; end := wanted - zone.smallest; found := 0; past := FALSE; jumped := FALSE; before := 0; first := 0; last := 0;
+    REPEAT                                                     (* every period in which it can lie, in order *)
+      status := PeriodAt(zone, at, p);
+      IF status = Ok THEN
+        moment := wanted - p.clock.offset;
+        IF moment < p.start THEN                               (* the clocks are past it here. Were they not there yet before? *)
+          IF past & ~jumped & (found = 0) THEN jumped := TRUE; first := moment; last := before END; past := FALSE
+        ELSIF moment >= p.end THEN past := TRUE; before := moment
+        ELSE INC(found); IF found = 1 THEN first := moment END; last := moment; past := FALSE END;
+        at := p.end
+      END
+    UNTIL (status # Ok) OR (at > end);
+    IF status # Ok THEN
+    ELSIF (found # 1) & (choice = Reject) THEN IF found = 0 THEN status := Skipped ELSE status := Repeated END
+    ELSIF (choice = Later) OR (choice = AsCalendars) & (found = 0) THEN status := At(zone, last, local.nanos, t)
+    ELSE status := At(zone, first, local.nanos, t) END
+  END
+RETURN status
+END FromLocal;
+
+(* ---- Counting ---- *)
+
+(** The moment `seconds` later, or earlier if negative. This counts time that passes: 86400 seconds after 12:00 the clocks can show
+    13:00. For the same clock time on the next day take AddDays. `result` may be `t` itself. *)
+PROCEDURE Add*(zone: Zone; t: ZonedTime; seconds: INTEGER; VAR result: ZonedTime): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := Overflow;
+  IF IsSecond(t.seconds) & (seconds <= Span) & (seconds >= -Span) THEN status := At(zone, t.seconds + seconds, t.local.nanos, result) END
+RETURN status
+END Add;
+
+PROCEDURE Move(zone: Zone; t: ZonedTime; n: INTEGER; months: BOOLEAN; choice: INTEGER; VAR result: ZonedTime): INTEGER;
+VAR now: ZonedTime; local: DateTime.LocalDateTime; status: INTEGER;
+BEGIN
+  status := InvalidRange; IF IsChoice(choice) THEN status := At(zone, t.seconds, t.local.nanos, now) END;
+  IF (status = Ok) & (n = 0) THEN result := now
+  ELSIF status = Ok THEN
+    local := now.local;
+    IF months THEN status := DateTime.AddMonths(now.local.date, n, local.date) ELSE status := DateTime.AddDays(now.local.date, n, local.date) END;
+    IF status # DateTime.Ok THEN status := Overflow ELSE status := FromLocal(zone, local, choice, result) END
+  END
+RETURN status
+END Move;
+
+(*! "Tomorrow at the same time", or "in a week". Do not add 86400 seconds for that: twice a year it is an hour wrong. *)
+(** The same clock time `days` later, or earlier if negative. If the clocks skip that time on the new day or show it twice, `choice`
+    decides, as in FromLocal. Adding 0 gives the same moment; with any other number the choice alone decides, so the second 02:30
+    does not stay the second unless you say Later.
+
+    For something that repeats, count from the first date each time and not from the last result: once 02:30 has become 03:30, it
+    would stay so. InvalidRange if `choice` is none of the four, also if `days` and `choice` are exchanged. *)
+PROCEDURE AddDays*(zone: Zone; t: ZonedTime; days, choice: INTEGER; VAR result: ZonedTime): INTEGER;
+RETURN Move(zone, t, days, FALSE, choice, result)
+END AddDays;
+
+(** The same clock time `months` later, or earlier if negative. A day that the new month does not have becomes its last one: 31
+    January and one month is 28 or 29 February. `choice` decides as in AddDays, and adding 0 gives the same moment. *)
+PROCEDURE AddMonths*(zone: Zone; t: ZonedTime; months, choice: INTEGER; VAR result: ZonedTime): INTEGER;
+RETURN Move(zone, t, months, TRUE, choice, result)
+END AddMonths;
+
+(** The first moment at which the clocks show this date. Do not take 00:00 for it: where the clocks jump at midnight, a day begins
+    at 01:00, and that is the result. If they go back over midnight, it is the first of the two beginnings.
+
+    Skipped if the zone left out the whole day, as Samoa did on 30 December 2011. InvalidDate if there is no such date. *)
+PROCEDURE StartOfDay*(zone: Zone; date: DateTime.CivilDate; VAR t: ZonedTime): INTEGER;
+VAR local: DateTime.LocalDateTime; p: Period; wanted, at, end, from, status: INTEGER; found: BOOLEAN;
+BEGIN
+  local.date := date; status := LocalSeconds(local, wanted); found := FALSE;
+  IF status = Ok THEN
+    at := wanted - zone.largest; end := wanted + DaySeconds - zone.smallest;
+    REPEAT
+      status := PeriodAt(zone, at, p);
+      IF status = Ok THEN
+        from := wanted - p.clock.offset; found := (from < p.end) & (from + DaySeconds > p.start);
+        IF found THEN IF from < p.start THEN from := p.start END; status := At(zone, from, 0, t) END;
+        at := p.end
+      END
+    UNTIL found OR (status # Ok) OR (at >= end);
+    IF (status = Ok) & ~found THEN status := Skipped END
+  END
+RETURN status
+END StartOfDay;
+
+(** The first moment after `seconds` at which the offset or the abbreviation changes, with what the clocks show from then on. To
+    list all changes, call it again with `t.seconds`. NoChange if there is none up to the year 9999, and NoRule if the data ends
+    before. *)
+PROCEDURE NextChange*(zone: Zone; seconds: INTEGER; VAR t: ZonedTime): INTEGER;
+VAR p: Period; clock: Clock; limit, status: INTEGER;
+BEGIN
+  status := Overflow; limit := 0; IF IsSecond(seconds) THEN status := PeriodAt(zone, seconds, p) END;
+  IF status = Ok THEN
+    limit := seconds; IF (zone.count > 0) & (limit < zone.final) THEN limit := zone.final END;
+    IF limit < Last THEN INC(limit, Cycle * DaySeconds) END;   (* after 400 years a rule repeats itself *)
+    clock := p.clock;
+    REPEAT IF (p.end > Last) OR (p.end > limit) THEN status := NoChange ELSE status := PeriodAt(zone, p.end, p) END
+    UNTIL (status # Ok) OR ~Same(clock, p.clock);
+    IF status = Ok THEN status := At(zone, p.start, 0, t) END
+  END
+RETURN status
+END NextChange;
+
+(** The same time as a value of @oberon/datetime, to write it as 2026-02-28T09:00:00+01:00 with DateTime.Strings.Format. The name of
+    the zone is lost on the way. PrecisionLoss if the offset has seconds, as some had until 1972; InvalidDate if `t` was never
+    set. *)
+PROCEDURE ToOffset*(t: ZonedTime; VAR result: DateTime.OffsetDateTime): INTEGER;
+VAR o: DateTime.OffsetDateTime; seconds, nanos, status: INTEGER;
+BEGIN
+  o.date := t.local.date; o.hour := t.local.hour; o.minute := t.local.minute; o.second := t.local.second; o.nanos := t.local.nanos;
+  o.offsetMinutes := t.offsetSeconds DIV 60; o.offsetUnknown := t.offsetUnknown; status := Ok;
+  IF t.offsetSeconds MOD 60 # 0 THEN status := PrecisionLoss
+  ELSIF DateTime.ToUnix(o, seconds, nanos) # DateTime.Ok THEN status := InvalidDate
+  ELSE result := o END
+RETURN status
+END ToOffset;
+
+(** A status in words, such as "the clocks jumped over this time". A short sentence without a capital or a full stop, for a
+    message. *)
+PROCEDURE Describe*(status: INTEGER): STRING;
+VAR s: STRING;
+BEGIN
+  CASE status OF
+    Ok: s := "no error"
+  | InvalidRange: s := "the nanoseconds or the choice are not valid"
+  | InvalidDate: s := "there is no such day or time"
+  | Skipped: s := "the clocks jumped over this time"
+  | Repeated: s := "the clocks showed this time more than once"
+  | NoRule: s := "the data of this time zone ends before this time"
+  | Overflow: s := "the time is outside the years 1 to 9999"
+  | PrecisionLoss: s := "the offset is not a whole number of minutes"
+  | Syntax: s := "it is not a time zone rule such as CET-1CEST,M3.5.0,M10.5.0/3"
+  | Corrupt: s := "the data is not that of a time zone, or it is damaged"
+  | Unsupported: s := "the data has leap seconds, or its rule does not say when summer time begins"
+  | InvalidName: s := "this cannot be the name of a time zone"
+  | UnknownZone: s := "there is no time zone of this name. Capitals count: Europe/Copenhagen"
+  | NoData: s := "this computer has no time zone data in the expected place"
+  | TooLarge: s := "the file is larger than 1 MiB. Read it yourself and hand it to TimeZones.Load"
+  | Unreadable: s := "the time zone data cannot be read"
+  | NotSet: s := "the time zone was never opened"
+  | NoChange: s := "the clocks do not change again"
+  ELSE s := "unknown status" END
+RETURN s
+END Describe;
+
+END TimeZones.

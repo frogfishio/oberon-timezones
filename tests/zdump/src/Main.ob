@@ -1,0 +1,188 @@
+MODULE Main;
+
+(* Compares every change of every zone from 1900 to 2100 with zdump, a program of the system that reads the same files with code of its own.
+   README.md says how to make the file. zdump prints two lines for each change: the last second before it, and the change itself.
+   Everything that is expected here is counted from these lines alone. *)
+IMPORT DateTime, IO, IO.Console, Lines := IO.Files.Lines, Process, Text, Z := TimeZones, TimeZones.System;
+
+CONST Max = 2000; Begin = -2208988800;                       (* 1900-01-01 *)
+TYPE Clock = RECORD offset: INTEGER; name: STRING END;
+VAR
+  until: INTEGER;                                               (* 2100-01-01, or the year that the command line names after the file *)
+  zone: Z.Zone; name: STRING; count: INTEGER;                 (* the zone that is read now, and its changes *)
+  when: ARRAY Max OF INTEGER; clock: ARRAY Max OF Clock;      (* clock[i] holds from when[i]; clock[0] before the first change *)
+  zones, lines, locals, skipped, repeated, days: INTEGER;
+  paired: BOOLEAN;                                            (* the last line was the second one of a change *)
+
+PROCEDURE Word(line: STRING; VAR at: INTEGER; VAR word: STRING);
+VAR start: INTEGER;
+BEGIN
+  WHILE (at < LEN(line)) & (line[at] = " ") DO INC(at) END; start := at;
+  WHILE (at < LEN(line)) & (line[at] # " ") DO INC(at) END; ASSERT(Text.Substr(line, start, at - start, word))
+END Word;
+
+PROCEDURE Int(s: STRING): INTEGER;
+VAR n, bad: INTEGER;
+BEGIN ASSERT(Text.ParseInt(s, n, bad) = 0)
+RETURN n
+END Int;
+
+PROCEDURE Part(s: STRING; start, count: INTEGER): INTEGER;
+VAR part: STRING;
+BEGIN ASSERT(Text.Substr(s, start, count, part))
+RETURN Int(part)
+END Part;
+
+PROCEDURE NameOf(month: INTEGER): STRING;
+VAR s: STRING;
+BEGIN ASSERT((month <= 12) & Text.Substr("JanFebMarAprMayJunJulAugSepOctNovDec", month * 3 - 3, 3, s))
+RETURN s
+END NameOf;
+
+(* Sat Mar  1 00:43:08 1919 *)
+PROCEDURE Stamp(line: STRING; VAR at: INTEGER): INTEGER;
+VAR word, day, time: STRING; d: DateTime.CivilDate; month, n: INTEGER;
+BEGIN
+  Word(line, at, word); Word(line, at, word); month := 1;
+  WHILE NameOf(month) # word DO INC(month) END;
+  Word(line, at, day); Word(line, at, time); Word(line, at, word);
+  ASSERT(DateTime.Date(Int(word), month, Int(day), d)); ASSERT(DateTime.ToDays(d, n) = DateTime.Ok)
+RETURN n * 86400 + Part(time, 0, 2) * 3600 + Part(time, 3, 2) * 60 + Part(time, 6, 2)
+END Stamp;
+
+PROCEDURE Fail(what: STRING; at: INTEGER);
+BEGIN ASSERT(Console.PrintLine(name + ": " + what + " at " + Text.FromInt(at)) = IO.Ok); ASSERT(FALSE)
+END Fail;
+
+PROCEDURE LocalOf(seconds: INTEGER; VAR local: DateTime.LocalDateTime);
+VAR rest: INTEGER;
+BEGIN
+  ASSERT(DateTime.FromDays(seconds DIV 86400, local.date) = DateTime.Ok); rest := seconds MOD 86400;
+  local.hour := rest DIV 3600; local.minute := rest DIV 60 MOD 60; local.second := rest MOD 60; local.nanos := 0
+END LocalOf;
+
+PROCEDURE DayOf(t: DateTime.LocalDateTime): INTEGER;
+VAR n: INTEGER;
+BEGIN ASSERT(DateTime.ToDays(t.date, n) = DateTime.Ok)
+RETURN n
+END DayOf;
+
+PROCEDURE CheckAt(seconds: INTEGER; c: Clock);
+VAR t: Z.ZonedTime; local: DateTime.LocalDateTime;
+BEGIN
+  IF Z.At(zone, seconds, 0, t) # Z.Ok THEN Fail("At has no answer", seconds) END;
+  LocalOf(seconds + c.offset, local);
+  IF (t.offsetSeconds # c.offset) OR (t.abbreviation # c.name) OR (t.local.hour # local.hour) OR (t.local.minute # local.minute)
+     OR (t.local.second # local.second) OR (DayOf(t.local) # DayOf(local)) THEN Fail("At is wrong", seconds) END
+END CheckAt;
+
+(* The change from which a clock runs, as a number and as the first moment. *)
+PROCEDURE From(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := Begin - 200000; IF i > 0 THEN n := when[i] END
+RETURN n
+END From;
+
+PROCEDURE To(i: INTEGER): INTEGER;
+VAR n: INTEGER;
+BEGIN n := until + 200000; IF i < count THEN n := when[i + 1] END
+RETURN n
+END To;
+
+PROCEDURE Expect(local: DateTime.LocalDateTime; choice, status, seconds, wanted: INTEGER);
+VAR t: Z.ZonedTime; got: INTEGER;
+BEGIN
+  t.seconds := 77; got := Z.FromLocal(zone, local, choice, t);
+  IF got # status THEN Fail("FromLocal says " + Text.FromInt(got), wanted) END;
+  IF t.seconds # seconds THEN Fail("FromLocal is wrong for choice " + Text.FromInt(choice), wanted) END
+END Expect;
+
+(* Which moments show this local time? Try every clock. If none does, the clocks jumped over it at one change. *)
+PROCEDURE CheckLocal(wanted: INTEGER);
+VAR local: DateTime.LocalDateTime; i, at, found, first, last, gap: INTEGER;
+BEGIN
+  IF (wanted > Begin + 200000) & (wanted < until - 200000) THEN
+    found := 0; first := 0; last := 0; gap := 0;
+    FOR i := 0 TO count DO
+      at := wanted - clock[i].offset;
+      IF (at >= From(i)) & (at < To(i)) THEN INC(found); IF found = 1 THEN first := at END; last := at END;
+      IF (i > 0) & (wanted - clock[i - 1].offset >= when[i]) & (at < when[i]) & (gap = 0) THEN gap := i END
+    END;
+    LocalOf(wanted, local); INC(locals);
+    IF found = 0 THEN
+      INC(skipped); ASSERT(gap > 0); first := wanted - clock[gap].offset; last := wanted - clock[gap - 1].offset;
+      Expect(local, Z.Reject, Z.Skipped, 77, wanted); Expect(local, Z.AsCalendars, Z.Ok, last, wanted)
+    ELSE
+      IF found = 1 THEN Expect(local, Z.Reject, Z.Ok, first, wanted) ELSE INC(repeated); Expect(local, Z.Reject, Z.Repeated, 77, wanted) END;
+      Expect(local, Z.AsCalendars, Z.Ok, first, wanted)
+    END;
+    Expect(local, Z.Earlier, Z.Ok, first, wanted); Expect(local, Z.Later, Z.Ok, last, wanted)
+  END
+END CheckLocal;
+
+PROCEDURE CheckDay(day: INTEGER);
+VAR date: DateTime.CivilDate; t: Z.ZonedTime; i, from, first, status: INTEGER;
+BEGIN
+  IF (day * 86400 > Begin + 200000) & (day * 86400 < until - 300000) THEN
+    first := until; ASSERT(DateTime.FromDays(day, date) = DateTime.Ok); INC(days);
+    FOR i := count TO 0 BY -1 DO
+      from := day * 86400 - clock[i].offset;
+      IF (from < To(i)) & (from + 86400 > From(i)) THEN IF from < From(i) THEN from := From(i) END; first := from END
+    END;
+    t.seconds := until; status := Z.StartOfDay(zone, date, t);
+    IF (t.seconds # first) OR (status # Z.Ok) & ((first # until) OR (status # Z.Skipped)) THEN Fail("StartOfDay is wrong", day * 86400) END
+  END
+END CheckDay;
+
+(* Everything around one change, and in the middle between two. *)
+PROCEDURE CheckZone;
+VAR i, k, old, new, status: INTEGER; t: Z.ZonedTime;
+BEGIN
+  IF count = 0 THEN CheckAt(Begin, clock[0]); CheckAt(0, clock[0]); CheckAt(until, clock[0]) END;
+  t.seconds := Begin;
+  FOR i := 1 TO count DO
+    old := when[i] + clock[i - 1].offset; new := when[i] + clock[i].offset;
+    CheckAt(when[i] - 1, clock[i - 1]); CheckAt(when[i], clock[i]); CheckAt(when[i] + (To(i) - when[i]) DIV 2, clock[i]);
+    FOR k := -1 TO 1 DO CheckLocal(old + k); CheckLocal(new + k) END;
+    CheckLocal((old + new) DIV 2); CheckLocal(when[i] + (To(i) - when[i]) DIV 2 + clock[i].offset);
+    FOR k := old DIV 86400 - 1 TO old DIV 86400 + 1 DO CheckDay(k) END; CheckDay(new DIV 86400);
+    IF (clock[i].offset # clock[i - 1].offset) OR (clock[i].name # clock[i - 1].name) THEN
+      status := Z.NextChange(zone, t.seconds, t); IF (status # Z.Ok) OR (t.seconds # when[i]) THEN Fail("NextChange is wrong", when[i]) END
+    END
+  END;
+  old := until; status := Z.NextChange(zone, t.seconds, t);
+  IF (status = Z.Ok) & (t.seconds < until) OR (status # Z.Ok) & (status # Z.NoChange) THEN Fail("one change more", t.seconds) END;
+  INC(zones)
+END CheckZone;
+
+(* Africa/Algiers  Sat Mar 16 23:00:00 1891 UT = Sat Mar 16 23:09:21 1891 PMT isdst=0 gmtoff=561 *)
+PROCEDURE Take(line: STRING);
+VAR word, abbreviation: STRING; at, seconds, local, offset, status: INTEGER; c: Clock;
+BEGIN
+  at := 0; Word(line, at, word);
+  IF word # name THEN
+    IF name # "" THEN CheckZone END;
+    name := word; count := -1; status := System.Open(name, zone);
+    IF status # Z.Ok THEN Fail(Z.Describe(status), 0) END
+  END;
+  seconds := Stamp(line, at); Word(line, at, word); ASSERT(word = "UT"); Word(line, at, word); ASSERT(word = "=");
+  local := Stamp(line, at); Word(line, at, abbreviation); Word(line, at, word); Word(line, at, word);
+  offset := Part(word, 7, LEN(word) - 7); ASSERT(local = seconds + offset); INC(lines);
+  c.offset := offset; c.name := abbreviation;
+  IF count < 0 THEN count := 0; clock[0] := c; CheckAt(Begin, c); paired := FALSE
+  ELSIF paired THEN paired := FALSE; ASSERT((clock[count].offset = offset) & (clock[count].name = abbreviation))
+  ELSE paired := TRUE; INC(count); when[count] := seconds; clock[count] := c END
+END Take;
+
+PROCEDURE main(): INTEGER;
+VAR r: Lines.Reader; path, line, year: STRING; d: DateTime.CivilDate; status, first: INTEGER;
+BEGIN
+  year := "2100"; status := Process.Argument(1, year); ASSERT(DateTime.Date(Int(year), 1, 1, d)); ASSERT(DateTime.ToDays(d, first) = DateTime.Ok); until := first * 86400;
+  ASSERT(Process.Argument(0, path) = Process.Ok); ASSERT(Lines.Open(r, path) = IO.Ok);
+  WHILE Lines.NextText(r, line) DO Take(line) END;
+  status := Lines.Close(r); ASSERT((status = IO.Ok) & (name # "")); CheckZone;
+  ASSERT(Console.PrintLine(Text.FromInt(zones) + " zones, " + Text.FromInt(lines) + " lines of zdump, " + Text.FromInt(locals)
+    + " local times (" + Text.FromInt(skipped) + " skipped, " + Text.FromInt(repeated) + " repeated) and " + Text.FromInt(days) + " days are the same") = IO.Ok)
+RETURN 0
+END main;
+END Main.

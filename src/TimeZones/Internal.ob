@@ -1,0 +1,136 @@
+(** The inside of TimeZones.System, which is the module to use. This one may change in any version. *)
+MODULE TimeZones.Internal;
+
+(* There are two entrances. A name can come from a stranger and never becomes a path: only what the folder itself lists is opened.
+   The value of TZ comes from whoever started the program, and may be a path. *)
+IMPORT Dirs := IO.Directories, F := IO.Files, IO, Text, TimeZones;
+
+CONST
+  FileLimit = 1048576;          (* LIMITS.md#file-size *)
+  Clock = "/etc/localtime";     (* the computer's own zone *)
+  Dots = 2;                     (* . and .. are no names. LIMITS.md#fixed-by-the-standard *)
+  MagicBytes = 4;               (* TZif. LIMITS.md#fixed-by-the-standard *)
+  VersionBytes = 32;            (* LIMITS.md#version-of-the-data *)
+
+(* Letters, digits and _ + - . in parts joined by slashes. No part is empty, "." or "..". *)
+PROCEDURE IsName(name: STRING): BOOLEAN;
+VAR i, size, start: INTEGER; ch: CHAR; ok, dots: BOOLEAN;
+BEGIN
+  size := LEN(name); i := 0; start := 0; ok := TRUE; dots := TRUE;
+  WHILE ok & (i < size) DO
+    ch := name[i];
+    IF ch = "/" THEN ok := (i > start) & ~(dots & (i - start <= Dots)); start := i + 1; dots := TRUE
+    ELSIF ch # "." THEN
+      dots := FALSE;
+      ok := (ch >= "A") & (ch <= "Z") OR (ch >= "a") & (ch <= "z") OR (ch >= "0") & (ch <= "9") OR (ch = "_") OR (ch = "+") OR (ch = "-")
+    END;
+    INC(i)
+  END
+RETURN ok & (i > start) & ~(dots & (i - start <= Dots))
+END IsName;
+
+(* Whether the folder lists this very name. A Mac would also open europe/copenhagen, and the same program would fail on Linux.
+   The dot at the end is there because Open refuses a link, and /usr/share/zoneinfo is one on a Mac. *)
+PROCEDURE Lists(folder, name: STRING; VAR entry: Dirs.Entry): INTEGER;
+VAR c: Dirs.Cursor; status, why: INTEGER; found: BOOLEAN;
+BEGIN
+  status := TimeZones.Ok; found := FALSE;
+  IF Dirs.Open(c, folder + "/.") # IO.Ok THEN
+    why := Dirs.Reason(c); status := TimeZones.Unreadable;
+    IF (why = Dirs.Missing) OR (why = Dirs.NotDirectory) OR (why = Dirs.InvalidPath) OR (why = Dirs.Unsupported) THEN status := TimeZones.NoData END
+  ELSE
+    WHILE ~found & Dirs.Next(c, entry) DO found := entry.name = name END;
+    IF ~found THEN status := TimeZones.UnknownZone; IF Dirs.Status(c) = IO.Failed THEN status := TimeZones.Unreadable END END;
+    IF Dirs.Close(c) # IO.Ok THEN status := TimeZones.Unreadable END
+  END
+RETURN status
+END Lists;
+
+PROCEDURE Read(path: STRING; missing: INTEGER; VAR data: BYTES): INTEGER;
+VAR report: F.Report; status: INTEGER;
+BEGIN
+  status := TimeZones.Ok;
+  IF F.ReadAll(path, FileLimit, data, report) # IO.Ok THEN
+    status := TimeZones.Unreadable;
+    IF report.reason = F.TooLarge THEN status := TimeZones.TooLarge
+    ELSIF (report.reason = F.Missing) OR (report.reason = F.IsDirectory) OR (report.reason = F.InvalidPath) THEN status := missing END
+  END
+RETURN status
+END Read;
+
+(* The links inside the folder are trusted, for the system itself is made of them. *)
+(** What TimeZones.System.OpenIn does. *)
+PROCEDURE Open*(folder, name: STRING; VAR zone: TimeZones.Zone): INTEGER;
+VAR path, part: STRING; entry: Dirs.Entry; data: BYTES; i, start, status: INTEGER;
+BEGIN
+  status := TimeZones.InvalidName;
+  IF IsName(name) THEN
+    path := folder; i := 0; start := 0;
+    REPEAT
+      WHILE (i < LEN(name)) & (name[i] # "/") DO INC(i) END;
+      ASSERT(Text.Substr(name, start, i - start, part)); status := Lists(path, part, entry);
+      IF (status = TimeZones.NoData) & (start > 0) THEN status := TimeZones.UnknownZone END;     (* a file, not a folder *)
+      path := path + "/" + entry.name; INC(i); start := i
+    UNTIL (status # TimeZones.Ok) OR (i > LEN(name));
+    IF (status = TimeZones.Ok) & (entry.kind # Dirs.Regular) & (entry.kind # Dirs.Link) THEN status := TimeZones.UnknownZone END;
+    IF status = TimeZones.Ok THEN status := Read(path, TimeZones.UnknownZone, data) END;
+    IF status = TimeZones.Ok THEN
+      IF (LEN(data) < MagicBytes) OR (data[0] # 84) OR (data[1] # 90) OR (data[2] # 105) OR (data[3] # 102) THEN
+        status := TimeZones.UnknownZone                                                         (* a list, such as zone.tab *)
+      ELSE status := TimeZones.Load(data, zone) END
+    END
+  END
+RETURN status
+END Open;
+
+PROCEDURE OpenPath(path: STRING; VAR zone: TimeZones.Zone): INTEGER;
+VAR data: BYTES; status: INTEGER;
+BEGIN
+  status := Read(path, TimeZones.NoData, data); IF status = TimeZones.Ok THEN status := TimeZones.Load(data, zone) END
+RETURN status
+END OpenPath;
+
+(** What a value of TZ means: empty is UTC, then a path, a name or a rule. A colon in front says that it is no rule. Never pass a
+    text from a stranger: it can be a path. *)
+PROCEDURE FromVariable*(folder, value: STRING; VAR zone: TimeZones.Zone): INTEGER;
+VAR text: STRING; status, rule: INTEGER; colon: BOOLEAN;
+BEGIN
+  text := value; colon := (LEN(text) > 0) & (text[0] = ":"); IF colon THEN ASSERT(Text.Substr(value, 1, LEN(value) - 1, text)) END;
+  IF text = "" THEN status := TimeZones.FromRule("UTC0", zone)
+  ELSIF text[0] = "/" THEN status := OpenPath(text, zone)
+  ELSE
+    status := Open(folder, text, zone);
+    IF ~colon & ((status = TimeZones.UnknownZone) OR (status = TimeZones.InvalidName) OR (status = TimeZones.NoData)) THEN
+      rule := TimeZones.FromRule(text, zone); IF rule # TimeZones.Syntax THEN status := rule END
+    END
+  END
+RETURN status
+END FromVariable;
+
+(** The zone of a computer on which TZ is not set, from /etc/localtime. *)
+PROCEDURE OfComputer*(VAR zone: TimeZones.Zone): INTEGER;
+RETURN OpenPath(Clock, zone)
+END OfComputer;
+
+(* The first line of a small text file, without `before`. A line that is empty or too long to be a version is none. *)
+PROCEDURE FirstLine(path, before: STRING; VAR line: STRING): BOOLEAN;
+VAR data: BYTES; i, start: INTEGER; s, head: STRING; ok: BOOLEAN;
+BEGIN
+  ok := Read(path, TimeZones.NoData, data) = TimeZones.Ok; i := 0; s := "";
+  WHILE ok & (i < LEN(data)) & (i <= LEN(before) + VersionBytes) & (data[i] > 31) & (data[i] < 127) DO s := s + STR(CHR(data[i])); INC(i) END;
+  start := LEN(before); ok := ok & (LEN(s) > start) & (LEN(s) <= start + VersionBytes) & Text.Substr(s, 0, start, head) & (head = before);
+  IF ok THEN ASSERT(Text.Substr(s, start, LEN(s) - start, line)) END
+RETURN ok
+END FirstLine;
+
+(** The version of the data in this folder, such as 2026f. A Mac keeps it in +VERSION, and most Linux systems in the first line of
+    tzdata.zi. NoData if neither is there. *)
+PROCEDURE Version*(folder: STRING; VAR version: STRING): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := TimeZones.NoData;
+  IF FirstLine(folder + "/+VERSION", "", version) OR FirstLine(folder + "/tzdata.zi", "# version ", version) THEN status := TimeZones.Ok END
+RETURN status
+END Version;
+
+END TimeZones.Internal.

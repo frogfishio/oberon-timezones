@@ -1,0 +1,28 @@
+MODULE Main;
+(* Ask what the clocks show in Copenhagen, and find the moment of that local time again, as many thousand times as the argument says,
+   or 600. Half of the moments are in the table of the file and half are after it, where the rule counts. The CPU time says how fast
+   that is. *)
+IMPORT IO, IO.Console, Process, Text, Text.Parse, TimeZones, TimeZones.System;
+
+PROCEDURE Work(zone: TimeZones.Zone; thousands: INTEGER): INTEGER;
+VAR t, back: TimeZones.ZonedTime; i, sum: INTEGER;
+BEGIN
+  sum := 0;
+  FOR i := 0 TO thousands * 1000 - 1 DO
+    ASSERT(TimeZones.At(zone, (i * 1000003) MOD 4102444800, 0, t) = TimeZones.Ok);   (* somewhere from 1970 to 2099 *)
+    ASSERT(TimeZones.FromLocal(zone, t.local, TimeZones.Earlier, back) = TimeZones.Ok); ASSERT(back.seconds <= t.seconds);
+    IF back.seconds = t.seconds THEN INC(sum) END
+  END
+RETURN sum
+END Work;
+
+PROCEDURE main(): INTEGER;
+VAR zone: TimeZones.Zone; argument: STRING; thousands, at: INTEGER;
+BEGIN
+  thousands := 600;
+  IF Process.Argument(0, argument) = Process.Ok THEN ASSERT(Text.ParseInt(argument, thousands, at) = Parse.Ok) END;
+  ASSERT(System.Open("Europe/Copenhagen", zone) = TimeZones.Ok);
+  ASSERT(Console.PrintLine(Text.FromInt(thousands) + " thousand times, " + Text.FromInt(Work(zone, thousands)) + " of them the same moment") = IO.Ok)
+RETURN 0
+END main;
+END Main.

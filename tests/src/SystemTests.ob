@@ -1,0 +1,162 @@
+MODULE SystemTests;
+
+(* TimeZones.Internal on a folder made here, below the current one, and TimeZones.System on this computer. *)
+IMPORT B := TestFile, Children := Process.Children, Dirs := IO.Directories, F := IO.Files, IO, Internal := TimeZones.Internal, Process, System := TimeZones.System, Z := TimeZones;
+
+CONST Top = "timezones-test.tmp"; Root = "timezones-test.tmp/zones"; Missing = "timezones-test.tmp/none"; Limit = 1048576;
+VAR large: ARRAY Limit + 1 OF BYTE; full: ARRAY Limit OF BYTE;
+
+PROCEDURE Write(path: STRING; data: BYTES);
+VAR report: F.Report;
+BEGIN ASSERT(F.Replace(path, data, report) = IO.Ok)
+END Write;
+
+PROCEDURE Delete(name: STRING);
+VAR why: INTEGER;
+BEGIN ASSERT(F.Remove(Root + "/" + name, why) = IO.Ok)
+END Delete;
+
+PROCEDURE Is(zone: Z.Zone; abbreviation: STRING);
+VAR t: Z.ZonedTime;
+BEGIN ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = abbreviation)
+END Is;
+
+PROCEDURE Refuses(name: STRING; status: INTEGER);
+VAR zone: Z.Zone; t: Z.ZonedTime;
+BEGIN ASSERT(Internal.Open(Root, name, zone) = status); ASSERT(Z.At(zone, 0, 0, t) = Z.NotSet)
+END Refuses;
+
+(* A file that begins with something else than TZif is no zone, and no damaged one. *)
+PROCEDURE NoZone(begin: STRING);
+VAR b: BYTES; i: INTEGER;
+BEGIN
+  b := BYTES(""::bytes); FOR i := 0 TO LEN(begin) - 1 DO b := b + B.One(ORD(begin[i])) END;
+  Write(Root + "/Other", b); Refuses("Other", Z.UnknownZone); Delete("Other")
+END NoZone;
+
+PROCEDURE Names;
+VAR zone: Z.Zone;
+BEGIN
+  ASSERT(Internal.Open(Root, "Europe/Copenhagen", zone) = Z.Ok); Is(zone, "CET");
+  ASSERT(System.OpenIn(Root, "Top+1", zone) = Z.Ok); Is(zone, "CET");
+  Refuses("europe/copenhagen", Z.UnknownZone); Refuses("Europe/copenhagen", Z.UnknownZone); Refuses("EUROPE/Copenhagen", Z.UnknownZone);   (* a Mac would open these *)
+  Refuses("Europe", Z.UnknownZone); Refuses("Europe/Nowhere", Z.UnknownZone); Refuses("Top+1/Copenhagen", Z.UnknownZone); Refuses("list.tab", Z.UnknownZone);
+  Refuses("GB", Z.UnknownZone); Refuses("Europe/x", Z.UnknownZone); Refuses("Europe/...", Z.UnknownZone); Refuses("Four", Z.Corrupt);
+  Refuses("Broken", Z.Corrupt); Refuses("Large", Z.TooLarge); Refuses("Full", Z.UnknownZone);      (* 1 MiB and a byte, and 1 MiB *)
+  NoZone("TZi"); NoZone("xZif2"); NoZone("Txif2"); NoZone("TZxf2"); NoZone("TZix2");                 (* too short, and one letter wrong *)
+  (* secret is a good file beside the folder: only the check of the name keeps it closed *)
+  Refuses("../secret", Z.InvalidName); Refuses("Europe/../../secret", Z.InvalidName); Refuses("../../etc/passwd", Z.InvalidName); Refuses("/etc/localtime", Z.InvalidName);
+  Refuses("", Z.InvalidName); Refuses(".", Z.InvalidName); Refuses("..", Z.InvalidName); Refuses("./Top+1", Z.InvalidName); Refuses("Europe//Copenhagen", Z.InvalidName);
+  Refuses("Europe/", Z.InvalidName); Refuses("Europe/Copenhagen/", Z.InvalidName); Refuses("Europe/.", Z.InvalidName); Refuses("Europe\\Copenhagen", Z.InvalidName);
+  Refuses("Europe/Copenhagen" + STR(CHR(1)), Z.InvalidName); Refuses("Europe/K" + STR(CHR(248)) + "benhavn", Z.InvalidName); Refuses("Top 1", Z.InvalidName);
+  Refuses("...", Z.UnknownZone); ASSERT(Internal.Open(Missing, "Europe/Copenhagen", zone) = Z.NoData);
+  ASSERT(Internal.Open(Root + "/Top+1", "Europe/Copenhagen", zone) = Z.NoData)
+END Names;
+
+(* The table in README.md. *)
+PROCEDURE Variable;
+VAR zone, none: Z.Zone; t: Z.ZonedTime;
+
+  PROCEDURE Means(value, abbreviation: STRING);
+  BEGIN zone := none; ASSERT(Internal.FromVariable(Root, value, zone) = Z.Ok); Is(zone, abbreviation)
+  END Means;
+
+BEGIN
+  Means("", "UTC"); Means(":", "UTC"); Means("Europe/Copenhagen", "CET"); Means(":Europe/Copenhagen", "CET"); Means("XYZ-3", "XYZ"); Means("<+03>-3", "+03");
+  Means("EST5", "CET");                                                         (* a file of this name goes before the rule *)
+  zone := none; ASSERT(Internal.FromVariable(Root, ":XYZ-3", zone) = Z.UnknownZone);
+  ASSERT(Internal.FromVariable(Root, "Europe/Copenhagn", zone) = Z.UnknownZone); ASSERT(Internal.FromVariable(Root, "../secret", zone) = Z.InvalidName);
+  ASSERT(Internal.FromVariable(Root, "CET-1CEST", zone) = Z.Unsupported); ASSERT(Internal.FromVariable(Root, "/no/such/file", zone) = Z.NoData);
+  ASSERT(Internal.FromVariable(Root, "/dev", zone) = Z.NoData);                     (* a folder *)
+  ASSERT(Internal.FromVariable(Root, "/dev/zero", zone) = Z.Unreadable);            (* the system does not open devices here, so nothing is read without an end *)
+  ASSERT(Internal.FromVariable(Missing, "Europe/Copenhagen", zone) = Z.NoData); ASSERT(Z.At(zone, 0, 0, t) = Z.NotSet);
+  ASSERT(Internal.FromVariable(Missing, "XYZ-3", zone) = Z.Ok); Is(zone, "XYZ")
+END Variable;
+
+PROCEDURE Versions;
+VAR version: STRING;
+BEGIN
+  version := "old"; ASSERT(Internal.Version(Root, version) = Z.NoData); ASSERT(version = "old");
+  Write(Root + "/tzdata.zi", BYTES("# version 2025b"::bytes) + B.One(10) + BYTES("# more"::bytes)); ASSERT(Internal.Version(Root, version) = Z.Ok); ASSERT(version = "2025b");
+  Write(Root + "/+VERSION", BYTES("a line of thirty-three characters"::bytes) + B.One(10)); ASSERT(Internal.Version(Root, version) = Z.Ok); ASSERT(version = "2025b");
+  Write(Root + "/+VERSION", BYTES("2026f"::bytes) + B.One(10)); ASSERT(Internal.Version(Root, version) = Z.Ok); ASSERT(version = "2026f");
+  Write(Root + "/+VERSION", BYTES("2026g"::bytes) + B.One(127)); ASSERT(Internal.Version(Root, version) = Z.Ok); ASSERT(version = "2026g");
+  Write(Root + "/+VERSION", BYTES("2026h"::bytes) + B.One(31)); ASSERT(Internal.Version(Root, version) = Z.Ok); ASSERT(version = "2026h")
+END Versions;
+
+PROCEDURE Refused(folder: STRING): BOOLEAN;
+VAR zone: Z.Zone; c: Dirs.Cursor; wanted: INTEGER;
+BEGIN
+  wanted := Z.UnknownZone;                                                      (* the tests run as the administrator *)
+  IF Dirs.Open(c, folder + "/.") = IO.Ok THEN ASSERT(Dirs.Close(c) = IO.Ok)
+  ELSIF Dirs.Reason(c) = Dirs.Denied THEN wanted := Z.Unreadable
+  ELSE wanted := Z.NoData END
+RETURN Internal.Open(folder, "no-such-zone", zone) = wanted
+END Refused;
+
+(* The same answer from both, whichever it is. *)
+PROCEDURE Alike(status: INTEGER; zone: Z.Zone; status2: INTEGER; zone2: Z.Zone);
+VAR t, u: Z.ZonedTime;
+BEGIN
+  ASSERT(status = status2);
+  IF status = Z.Ok THEN ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(Z.At(zone2, 0, 0, u) = Z.Ok); ASSERT((t.abbreviation = u.abbreviation) & (t.offsetSeconds = u.offsetSeconds)) END
+END Alike;
+
+(* This program starts itself again with other variables: Here has to give `here`, and Open to find `name` in `folder`. *)
+PROCEDURE Child*(): INTEGER;
+VAR zone, zone2: Z.Zone; here, name, folder: STRING; status: INTEGER;
+BEGIN
+  ASSERT(Process.Argument(0, here) = Process.Ok); ASSERT(Process.Argument(1, name) = Process.Ok);
+  ASSERT(Process.Argument(2, folder) = Process.Ok);
+  ASSERT(System.Here(zone) = Z.Ok); Is(zone, here); status := System.Open(name, zone); Alike(status, zone, Internal.Open(folder, name, zone2), zone2)
+RETURN 0
+END Child;
+
+PROCEDURE Starts(variable, value, here, name, folder: STRING);
+VAR child: Children.Child; setup: Children.Setup; outcome: Children.Outcome; program: STRING; args, env: ARRAY 3 OF STRING;
+BEGIN
+  ASSERT(Process.ProgramName(program) = Process.Ok); args[0] := here; args[1] := name; args[2] := folder; env[0] := "TZDIR=" + variable; env[1] := "TZ=" + value;
+  ASSERT(Children.StartWith(child, program, args, 3, env, 2, setup) = Children.Ok); ASSERT(Children.Wait(child, 60000, outcome) = Children.Ok);
+  ASSERT(Children.Succeeded(outcome))
+END Starts;
+
+PROCEDURE Settings;
+VAR zone, zone2: Z.Zone; text: STRING; status: INTEGER;
+BEGIN
+  Starts(Root, "XYZ-3", "XYZ", "Top+1", Root); Starts(Root, "", "UTC", "Top+1", Root); Starts(Root, "Top+1", "CET", "EST5", Root);
+  Starts("", "XYZ-3", "XYZ", "Etc/UTC", "/usr/share/zoneinfo");
+  IF Process.Environment("TZ", text) = Process.Missing THEN status := System.Here(zone); Alike(status, zone, Internal.OfComputer(zone2), zone2) END;
+  IF Process.Environment("TZDIR", text) = Process.Missing THEN
+    status := System.Open("Etc/UTC", zone); Alike(status, zone, Internal.Open("/usr/share/zoneinfo", "Etc/UTC", zone2), zone2)
+  END
+END Settings;
+
+(* Whatever this computer has, the answers fit together. *)
+PROCEDURE Computer;
+VAR zone: Z.Zone; status: INTEGER; version: STRING;
+BEGIN
+  status := System.Open("Europe/Copenhagen", zone); ASSERT((status = Z.Ok) OR (status = Z.NoData));
+  IF status = Z.Ok THEN
+    Is(zone, "CET"); ASSERT(System.Open("europe/copenhagen", zone) = Z.UnknownZone);
+    ASSERT(System.Open("Etc/UCT", zone) = Z.Ok); Is(zone, "UTC");                   (* a link on many Linux systems *)
+    ASSERT(System.Open("../../etc/passwd", zone) = Z.InvalidName);
+    status := System.Version(version); ASSERT((status = Z.NoData) OR (LEN(version) >= 5))
+  END;
+  (* folders that only the administrator may read, on Linux and on a Mac *)
+  ASSERT(Refused("/root") & Refused("/var/root"));
+  status := System.Here(zone); ASSERT(status # Z.Corrupt)
+END Computer;
+
+PROCEDURE Run*;
+VAR f: B.File; why: INTEGER; good: BYTES;
+BEGIN
+  B.Copenhagen(f, 2); good := B.Bytes(f);
+  ASSERT(Dirs.Ensure(Top, why) = IO.Ok); ASSERT(Dirs.Ensure(Root, why) = IO.Ok); ASSERT(Dirs.Ensure(Root + "/Europe", why) = IO.Ok);
+  Write(Root + "/Europe/Copenhagen", good); Write(Root + "/Top+1", good); Write(Root + "/EST5", good); Write(Root + "/list.tab", BYTES("# a list"::bytes));
+  Write(Top + "/secret", good); Write(Root + "/Broken", B.Cut(good, 100)); Write(Root + "/Four", B.Cut(good, 4)); Write(Root + "/Large", BYTES(large)); Write(Root + "/Full", BYTES(full));
+  Names; Variable; Versions; Settings; Computer;
+  Delete("Europe/Copenhagen"); Delete("Top+1"); Delete("EST5"); Delete("list.tab"); Delete("Broken"); Delete("Four"); Delete("Large"); Delete("Full"); Delete("tzdata.zi"); Delete("+VERSION");
+  ASSERT(F.Remove(Top + "/secret", why) = IO.Ok); ASSERT(Dirs.Remove(Root + "/Europe", why) = IO.Ok); ASSERT(Dirs.Remove(Root, why) = IO.Ok); ASSERT(Dirs.Remove(Top, why) = IO.Ok)
+END Run;
+
+END SystemTests.

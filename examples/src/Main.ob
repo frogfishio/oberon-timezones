@@ -1,0 +1,45 @@
+MODULE Main;
+(* A call at 09:30 in New York, seen from Copenhagen, and an alarm at 02:30 on the night when the clocks change. *)
+IMPORT DateTime, Days := DateTime.Strings, IO, IO.Console, TimeZones, TimeZones.System;
+
+PROCEDURE Print(line: STRING);
+BEGIN ASSERT(Console.PrintLine(line) = IO.Ok)
+END Print;
+
+PROCEDURE Show(what: STRING; t: TimeZones.ZonedTime);
+BEGIN Print(what + Days.FormatLocal(t.local) + " " + t.abbreviation)
+END Show;
+
+PROCEDURE Local(text: STRING; VAR local: DateTime.LocalDateTime);
+VAR at: INTEGER;
+BEGIN ASSERT(Days.ParseLocal(text, local, at) = DateTime.Ok)
+END Local;
+
+PROCEDURE Call(newYork, copenhagen: TimeZones.Zone);
+VAR local: DateTime.LocalDateTime; t: TimeZones.ZonedTime;
+BEGIN
+  Local("2026-03-16T09:30", local);
+  ASSERT(TimeZones.FromLocal(newYork, local, TimeZones.Reject, t) = TimeZones.Ok); Show("The call in New York:   ", t);
+  ASSERT(TimeZones.At(copenhagen, t.seconds, 0, t) = TimeZones.Ok); Show("The same in Copenhagen: ", t)
+END Call;
+
+PROCEDURE Alarm(zone: TimeZones.Zone);
+VAR local: DateTime.LocalDateTime; first, t: TimeZones.ZonedTime; day: INTEGER;
+BEGIN
+  Local("2026-03-29T02:30", local);
+  Print("02:30 on 29 March:      " + TimeZones.Describe(TimeZones.FromLocal(zone, local, TimeZones.Reject, t)));
+  Local("2026-03-28T02:30", local); ASSERT(TimeZones.FromLocal(zone, local, TimeZones.Reject, first) = TimeZones.Ok);
+  FOR day := 0 TO 2 DO
+    ASSERT(TimeZones.AddDays(zone, first, day, TimeZones.AsCalendars, t) = TimeZones.Ok); Show("The alarm rings at      ", t)
+  END
+END Alarm;
+
+PROCEDURE main(): INTEGER;
+VAR newYork, copenhagen: TimeZones.Zone; status: INTEGER;
+BEGIN
+  status := System.Open("America/New_York", newYork);
+  IF status = TimeZones.Ok THEN status := System.Open("Europe/Copenhagen", copenhagen) END;
+  IF status = TimeZones.Ok THEN Call(newYork, copenhagen); Alarm(copenhagen) ELSE Print(TimeZones.Describe(status)) END
+RETURN 0
+END main;
+END Main.

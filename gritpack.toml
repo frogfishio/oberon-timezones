@@ -1,0 +1,15 @@
+[package]
+name = "@oberon/timezones"
+version = "1.0.0"
+dialect = "oberon/07z"
+encoding = "source/utf8"
+description = "Time zones by name: what the clocks in Europe/Copenhagen show at a moment, which moment a local time means, and days that do not have 24 hours."
+keywords = ["oberon", "oberon-07z", "time-zone", "timezone", "tzdata", "iana", "tzif", "rfc-9636", "daylight-saving", "summer-time"]
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+files = ["src/**", "README.md", "LIMITS.md", "CHANGELOG.md", "LICENSE"]
+
+[dependencies]
+"@oberon/datetime" = "=1.0.0"
+"@oberon/stdlib" = "=1.0.0"

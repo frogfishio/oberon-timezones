@@ -1,0 +1,55 @@
+(** Finds the time zones of this computer, in the folder that the environment variable TZDIR names, or else in /usr/share/zoneinfo.
+
+    Every call reads its files again and remembers nothing, so it sees an update of the data and a new setting of the computer. A
+    Zone that you already have does not change. The statuses are those of TimeZones. Where the system has no data, as on Windows,
+    the status is NoData: deliver a folder with your program and use OpenIn. *)
+MODULE TimeZones.System;
+
+IMPORT Process, TimeZones, TimeZones.Internal;
+
+(* TZDIR, as for the programs of the system itself. *)
+PROCEDURE Folder(): STRING;
+VAR folder: STRING;
+BEGIN
+  IF (Process.Environment("TZDIR", folder) # Process.Ok) OR (folder = "") THEN folder := "/usr/share/zoneinfo" END
+RETURN folder
+END Folder;
+
+(** Open a zone by its name, such as Europe/Copenhagen. There is nothing to close.
+
+    The name may come from a stranger. It never becomes a path: ../../etc/passwd is InvalidName before anything is opened, and only
+    a file that the folder itself lists is read. Capitals count on every system, so europe/copenhagen is UnknownZone also on a Mac.
+    NoData if the computer has no time zones. `zone` changes only with Ok. *)
+PROCEDURE Open*(name: STRING; VAR zone: TimeZones.Zone): INTEGER;
+RETURN Internal.Open(Folder(), name, zone)
+END Open;
+
+(** The same in a folder of your own, such as one that you deliver with your program. Never take `folder` from a stranger: it is a
+    path. *)
+PROCEDURE OpenIn*(folder, name: STRING; VAR zone: TimeZones.Zone): INTEGER;
+RETURN Internal.Open(folder, name, zone)
+END OpenIn;
+
+(*! "The local time zone", for showing times to the person at this computer. *)
+(** Open the zone in which this program runs. The environment variable TZ comes first: empty means UTC, and otherwise it holds a
+    name, the path of a file, or a rule such as CET-1CEST,M3.5.0,M10.5.0/3. If it is not set, the zone is that of the computer,
+    /etc/localtime.
+
+    A TZ that means nothing is an error here, such as UnknownZone, and not UTC in silence. A program that runs for long calls this
+    again to see a new setting. The name of the zone is not known. `zone` changes only with Ok. *)
+PROCEDURE Here*(VAR zone: TimeZones.Zone): INTEGER;
+VAR value: STRING; found, status: INTEGER;
+BEGIN
+  found := Process.Environment("TZ", value);
+  IF found = Process.Ok THEN status := Internal.FromVariable(Folder(), value, zone)
+  ELSIF (found = Process.Missing) OR (found = Process.Unsupported) THEN status := Internal.OfComputer(zone)
+  ELSE status := TimeZones.InvalidName END
+RETURN status
+END Here;
+
+(** The version of the time zone data, such as 2026f. NoData if the system does not say; the zones can still be there. *)
+PROCEDURE Version*(VAR version: STRING): INTEGER;
+RETURN Internal.Version(Folder(), version)
+END Version;
+
+END TimeZones.System.

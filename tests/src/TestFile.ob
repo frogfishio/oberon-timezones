@@ -1,0 +1,75 @@
+MODULE TestFile;
+
+(* Writes a small file of RFC 9636 with three types or one, up to three changes, and with the faults that a test asks for. *)
+TYPE File* = RECORD
+    version*, count*, types*, leaps*, summer*, name1At*, huge*: INTEGER;
+    when*, kind*: ARRAY 3 OF INTEGER;
+    offset0*, offset1*, offset2*: INTEGER;
+    name0*, rule*, tail*: STRING                  (* the places of the other names move with the length of name0 *)
+  END;
+
+(* Copenhagen, with its mean time until 1893, one zone for the winter, and the first summer time of 1980 (6 April, 01:00 UTC). *)
+PROCEDURE Copenhagen*(VAR f: File; version: INTEGER);
+BEGIN
+  f.version := version + 48; IF version = 1 THEN f.version := 0 END;
+  f.count := 2; f.types := 3; f.leaps := 0; f.summer := 1; f.name1At := 4; f.huge := -1; f.tail := ""; f.name0 := "CMT"; f.rule := "CET-1CEST,M3.5.0,M10.5.0/3";
+  f.when[0] := -1000000000; f.kind[0] := 1; f.when[1] := 323830800; f.kind[1] := 2; f.offset0 := 3020; f.offset1 := 3600; f.offset2 := 7200
+END Copenhagen;
+
+PROCEDURE One*(value: INTEGER): BYTES;
+VAR b: ARRAY 1 OF BYTE;
+BEGIN b[0] := value MOD 256
+RETURN BYTES(b)
+END One;
+
+PROCEDURE Number(value, count: INTEGER): BYTES;
+VAR b: BYTES; i, rest: INTEGER;
+BEGIN b := BYTES(""::bytes); rest := value; FOR i := 1 TO count DO b := One(rest) + b; rest := rest DIV 256 END
+RETURN b
+END Number;
+
+PROCEDURE Ascii(s: STRING): BYTES;
+VAR b: BYTES; i: INTEGER;
+BEGIN b := BYTES(""::bytes); FOR i := 0 TO LEN(s) - 1 DO b := b + One(ORD(s[i])) END
+RETURN b
+END Ascii;
+
+PROCEDURE Type(offset, summer, name: INTEGER): BYTES;
+RETURN Number(offset, 4) + One(summer) + One(name)
+END Type;
+
+PROCEDURE Block(f: File; wide: INTEGER): BYTES;
+VAR b: BYTES; i, more: INTEGER; counts: ARRAY 6 OF INTEGER;
+BEGIN
+  counts[0] := 0; counts[1] := 0; counts[2] := f.leaps; counts[3] := f.count; counts[4] := f.types; more := LEN(f.name0) - 3; counts[5] := 13 + more;
+  IF f.huge >= 0 THEN counts[f.huge] := 0FFFFFFFFH END;
+  b := Ascii("TZif") + One(f.version) + Number(0, 15); FOR i := 0 TO 5 DO b := b + Number(counts[i], 4) END;
+  FOR i := 0 TO f.count - 1 DO b := b + Number(f.when[i], wide) END; FOR i := 0 TO f.count - 1 DO b := b + One(f.kind[i]) END;
+  b := b + Type(f.offset0, 0, 0); IF f.types = 3 THEN b := b + Type(f.offset1, 0, f.name1At + more) + Type(f.offset2, f.summer, 8 + more) END;
+  b := b + Ascii(f.name0) + One(0) + Ascii("CET") + One(0) + Ascii("CEST") + One(0);
+  FOR i := 1 TO f.leaps DO b := b + Number(78796800, wide) + Number(1, 4) END
+RETURN b
+END Block;
+
+PROCEDURE Bytes*(f: File): BYTES;
+VAR b: BYTES;
+BEGIN b := Block(f, 4); IF f.version # 0 THEN b := b + Block(f, 8) + One(10) + Ascii(f.rule) + One(10) END
+RETURN b + Ascii(f.tail)
+END Bytes;
+
+PROCEDURE Cut*(data: BYTES; count: INTEGER): BYTES;
+VAR b: BYTES; i: INTEGER;
+BEGIN b := BYTES(""::bytes); FOR i := 0 TO count - 1 DO b := b + One(data[i]) END
+RETURN b
+END Cut;
+
+PROCEDURE Flip*(data: BYTES; at, bit: INTEGER): BYTES;
+VAR b: BYTES; i, value, power: INTEGER;
+BEGIN
+  b := Cut(data, at); power := 1; FOR i := 1 TO bit DO power := power * 2 END;
+  value := data[at]; IF value DIV power MOD 2 = 1 THEN DEC(value, power) ELSE INC(value, power) END; b := b + One(value);
+  FOR i := at + 1 TO LEN(data) - 1 DO b := b + One(data[i]) END
+RETURN b
+END Flip;
+
+END TestFile.

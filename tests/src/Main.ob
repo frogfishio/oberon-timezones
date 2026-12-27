@@ -1,0 +1,267 @@
+MODULE Main;
+
+(* Small files made here, with known changes, and every way in which they can be wrong. *)
+IMPORT B := TestFile, DateTime, D := DateTime.Strings, Process, SystemTests, Z := TimeZones;
+
+CONST NewYear2026 = 1767225600; Copenhagen = "CET-1CEST,M3.5.0,M10.5.0/3";
+
+PROCEDURE Local(text: STRING; VAR local: DateTime.LocalDateTime);
+VAR at: INTEGER;
+BEGIN ASSERT(D.ParseLocal(text, local, at) = DateTime.Ok)
+END Local;
+
+PROCEDURE Rule(text: STRING; VAR zone: Z.Zone);
+BEGIN ASSERT(Z.FromRule(text, zone) = Z.Ok)
+END Rule;
+
+(* The local time and the abbreviation, such as 2026-03-29T03:30:00 CEST. *)
+PROCEDURE Shows(t: Z.ZonedTime; text: STRING): BOOLEAN;
+RETURN D.FormatLocal(t.local) + " " + t.abbreviation = text
+END Shows;
+
+PROCEDURE From(zone: Z.Zone; text: STRING; choice, status: INTEGER; wanted: STRING);
+VAR local: DateTime.LocalDateTime; t: Z.ZonedTime;
+BEGIN
+  Local(text, local); t.seconds := 77; ASSERT(Z.FromLocal(zone, local, choice, t) = status);
+  IF status = Z.Ok THEN ASSERT(Shows(t, wanted)) ELSE ASSERT(t.seconds = 77) END
+END From;
+
+(* A choice and a number of days beside each other, exchanged: never a date. The constants are far outside all days and months. *)
+PROCEDURE Exchanged;
+VAR zone: Z.Zone; t, u: Z.ZonedTime; choice, n: INTEGER;
+BEGIN
+  Rule(Copenhagen, zone); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); u.seconds := 77;
+  FOR choice := Z.Reject TO Z.AsCalendars DO
+    FOR n := -31 TO 31 DO
+      ASSERT(Z.AddDays(zone, t, choice, n, u) = Z.InvalidRange); ASSERT(Z.AddMonths(zone, t, choice, n, u) = Z.InvalidRange)
+    END;
+    ASSERT(Z.AddDays(zone, t, choice, choice, u) = Z.Overflow); ASSERT(Z.AddMonths(zone, t, choice, choice, u) = Z.Overflow)
+  END;
+  ASSERT(Z.AddDays(zone, t, 0, Z.Reject - 1, u) = Z.InvalidRange); ASSERT(Z.AddMonths(zone, t, 1, Z.AsCalendars + 1, u) = Z.InvalidRange);
+  ASSERT(u.seconds = 77)
+END Exchanged;
+
+(* The moments of Copenhagen in 2026: 1774746000 is 01:00 UTC on 29 March, 1792890000 is 01:00 UTC on 25 October. *)
+PROCEDURE Choices;
+VAR zone: Z.Zone; local: DateTime.LocalDateTime; t, u: Z.ZonedTime; o: DateTime.OffsetDateTime;
+BEGIN
+  Rule(Copenhagen, zone);
+  ASSERT(Z.At(zone, 1774746000 - 1, 5, t) = Z.Ok); ASSERT(Shows(t, "2026-03-29T01:59:59.000000005 CET")); ASSERT(t.offsetSeconds = 3600);
+  ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); ASSERT(Shows(t, "2026-03-29T03:00:00 CEST")); ASSERT((t.offsetSeconds = 7200) & ~t.offsetUnknown);
+  From(zone, "2026-03-29T02:30", Z.Reject, Z.Skipped, ""); From(zone, "2026-03-29T02:30", Z.Earlier, Z.Ok, "2026-03-29T01:30:00 CET");
+  From(zone, "2026-03-29T02:30", Z.Later, Z.Ok, "2026-03-29T03:30:00 CEST");
+  From(zone, "2026-03-29T02:30", Z.AsCalendars, Z.Ok, "2026-03-29T03:30:00 CEST");
+  From(zone, "2026-10-25T02:30", Z.Reject, Z.Repeated, ""); From(zone, "2026-10-25T02:30", Z.Earlier, Z.Ok, "2026-10-25T02:30:00 CEST");
+  From(zone, "2026-10-25T02:30", Z.Later, Z.Ok, "2026-10-25T02:30:00 CET");
+  From(zone, "2026-10-25T02:30", Z.AsCalendars, Z.Ok, "2026-10-25T02:30:00 CEST");
+  From(zone, "2026-10-25T03:00", Z.Reject, Z.Ok, "2026-10-25T03:00:00 CET"); From(zone, "2026-03-29T03:00", Z.Reject, Z.Ok, "2026-03-29T03:00:00 CEST");
+  Local("2026-07-01T12:00", local); ASSERT(Z.FromLocal(zone, local, 0, t) = Z.InvalidRange); ASSERT(Z.FromLocal(zone, local, Z.AsCalendars + 1, t) = Z.InvalidRange);
+  local.hour := 24; ASSERT(Z.FromLocal(zone, local, Z.Reject, t) = Z.InvalidDate);
+  (* a day of 23 hours, a day of 25 hours *)
+  Local("2026-03-28T12:00", local); ASSERT(Z.FromLocal(zone, local, Z.Reject, t) = Z.Ok);
+  ASSERT(Z.Add(zone, t, 86400, u) = Z.Ok); ASSERT(Shows(u, "2026-03-29T13:00:00 CEST"));
+  ASSERT(Z.AddDays(zone, t, 1, Z.Reject, u) = Z.Ok); ASSERT(Shows(u, "2026-03-29T12:00:00 CEST") & (u.seconds - t.seconds = 82800));
+  (* the second 02:30: nothing added keeps it, and then the choice decides *)
+  Local("2026-10-25T02:30", local); ASSERT(Z.FromLocal(zone, local, Z.Later, t) = Z.Ok);
+  ASSERT(Z.AddDays(zone, t, 0, Z.Reject, u) = Z.Ok); ASSERT(u.seconds = t.seconds);
+  ASSERT(Z.AddMonths(zone, t, 0, Z.Earlier, u) = Z.Ok); ASSERT(u.seconds = t.seconds);
+  ASSERT(Z.AddDays(zone, t, 1, Z.Reject, u) = Z.Ok); ASSERT(Shows(u, "2026-10-26T02:30:00 CET"));
+  ASSERT(Z.AddDays(zone, u, -1, Z.Reject, t) = Z.Repeated); ASSERT(Z.AddDays(zone, u, -1, Z.Earlier, t) = Z.Ok); ASSERT(Shows(t, "2026-10-25T02:30:00 CEST"));
+  ASSERT(Z.AddMonths(zone, u, -13, Z.Reject, t) = Z.Ok); ASSERT(Shows(t, "2025-09-26T02:30:00 CEST"));
+  Local("2026-01-31T09:00", local); ASSERT(Z.FromLocal(zone, local, Z.Reject, t) = Z.Ok);
+  ASSERT(Z.AddMonths(zone, t, 1, Z.Reject, u) = Z.Ok); ASSERT(Shows(u, "2026-02-28T09:00:00 CET"));
+  ASSERT(Z.ToOffset(u, o) = Z.Ok); ASSERT(D.Format(o) = "2026-02-28T09:00:00+01:00")
+END Choices;
+
+PROCEDURE Edges;
+VAR zone, none: Z.Zone; local: DateTime.LocalDateTime; t: Z.ZonedTime; day: DateTime.CivilDate;
+BEGIN
+  Rule("UTC0", zone); t.seconds := 77;
+  ASSERT(Z.At(none, 0, 0, t) = Z.NotSet); Local("2026-07-01T12:00", local); ASSERT(Z.FromLocal(none, local, Z.Later, t) = Z.NotSet);
+  ASSERT(Z.StartOfDay(none, local.date, t) = Z.NotSet); ASSERT(Z.NextChange(none, 0, t) = Z.NotSet);
+  ASSERT(Z.At(zone, 0, -1, t) = Z.InvalidRange); ASSERT(Z.At(zone, 0, 1000000000, t) = Z.InvalidRange);
+  ASSERT(Z.At(zone, 253402300800, 0, t) = Z.Overflow); ASSERT(Z.At(zone, -62135596801, 0, t) = Z.Overflow);
+  ASSERT(Z.At(zone, 9223372036854775807, 0, t) = Z.Overflow); ASSERT(Z.At(zone, -9223372036854775807 - 1, 0, t) = Z.Overflow);
+  ASSERT(Z.NextChange(zone, 9223372036854775807, t) = Z.Overflow); ASSERT(Z.NextChange(zone, 0, t) = Z.NoChange);
+  ASSERT(Z.StartOfDay(zone, day, t) = Z.InvalidDate); ASSERT(t.seconds = 77);
+  ASSERT(Z.At(zone, 253402300799, 0, t) = Z.Ok); ASSERT(Shows(t, "9999-12-31T23:59:59 UTC"));
+  ASSERT(Z.Add(zone, t, 1, t) = Z.Overflow); ASSERT(Z.Add(zone, t, 9223372036854775807, t) = Z.Overflow); ASSERT(Z.AddDays(zone, t, 1, Z.Later, t) = Z.Overflow);
+  ASSERT(Z.At(zone, -62135596800, 0, t) = Z.Ok); ASSERT(Shows(t, "0001-01-01T00:00:00 UTC"));
+  ASSERT(Z.AddMonths(zone, t, -9223372036854775807, Z.Later, t) = Z.Overflow);
+  ASSERT(Z.Add(zone, t, 315537897599, t) = Z.Ok); ASSERT(Shows(t, "9999-12-31T23:59:59 UTC"));                     (* all the years at once *)
+  ASSERT(Z.Add(zone, t, -315537897599, t) = Z.Ok); ASSERT(Shows(t, "0001-01-01T00:00:00 UTC"));
+  (* on both ends of the years, where the moment itself is outside them *)
+  Rule("<+14>-14", zone); From(zone, "0001-01-01T00:00", Z.Reject, Z.Ok, "0001-01-01T00:00:00 +14");
+  Rule("<-12>12", zone); From(zone, "9999-12-31T23:59:59", Z.Reject, Z.Ok, "9999-12-31T23:59:59 -12")
+END Edges;
+
+(* Rules from the documents of POSIX and tzdata, each with a day worked out by hand from the calendar of that year. *)
+PROCEDURE Rules;
+VAR zone: Z.Zone; t: Z.ZonedTime; day: DateTime.CivilDate; i: INTEGER;
+
+  PROCEDURE Next(rule: STRING; seconds, change: INTEGER; text: STRING);
+  BEGIN
+    Rule(rule, zone); ASSERT(Z.NextChange(zone, seconds, t) = Z.Ok); ASSERT(Shows(t, text)); IF change # 0 THEN ASSERT(t.seconds = change) END
+  END Next;
+
+  PROCEDURE Bad(text: STRING);
+  BEGIN ASSERT(Z.FromRule(text, zone) = Z.Syntax)
+  END Bad;
+
+BEGIN
+  Next(Copenhagen, NewYear2026, 1774746000, "2026-03-29T03:00:00 CEST"); Next(Copenhagen, 1774746000, 1792890000, "2026-10-25T02:00:00 CET");
+  Next("AEST-10AEDT,M10.1.0,M4.1.0/3", NewYear2026, 0, "2026-04-05T02:00:00 AEST");                  (* the southern half *)
+  Next("AEST-10AEDT,M10.1.0,M4.1.0/3", t.seconds, 0, "2026-10-04T03:00:00 AEDT");
+  Next("<-02>2<-01>,M3.5.0/-1,M10.5.0/0", NewYear2026, 0, "2026-03-29T00:00:00 -01");               (* 23:00 on the day before *)
+  Next("EET-2EEST,M3.4.4/50,M10.4.4/50", NewYear2026, 0, "2026-03-28T03:00:00 EEST");               (* 02:00 two days after a Thursday *)
+  Next("<+1030>-10:30<+11>-11,M10.1.0,M4.1.0", NewYear2026, 0, "2026-04-05T01:30:00 +1030");        (* half an hour *)
+  Next("XXX3YYY,J60/0,300/0", NewYear2026, 0, "2026-03-01T01:00:00 YYY"); Next("XXX3YYY,J60/0,300/0", 1830297600, 0, "2028-03-01T01:00:00 YYY");
+  Next("XXX3YYY,59/0,300/0", 1830297600, 0, "2028-02-29T01:00:00 YYY");                               (* 59 counts 29 February, J60 does not *)
+  Next("XXX3YYY,J59/0,300/0", 1830297600, 0, "2028-02-28T01:00:00 YYY");
+  Next("XXX-1:30:15YYY,M1.1.1/-167,M7.1.1/167:59:59", NewYear2026, 0, "2026-07-12T22:59:59 XXX");    (* a week before, almost a week after *)
+  ASSERT(Z.At(zone, t.seconds, 0, t) = Z.Ok); ASSERT(t.offsetSeconds = 5415);
+  Rule("EST5EDT,0/0,J365/25", zone);                                                                    (* summer time all year *)
+  FOR i := 0 TO 800 DO ASSERT(Z.At(zone, NewYear2026 + i * 86400, 0, t) = Z.Ok); ASSERT(t.abbreviation = "EDT") END;
+  ASSERT(Z.At(zone, NewYear2026 + 5 * 3600 - 1, 0, t) = Z.Ok); ASSERT(t.offsetSeconds = -14400);
+  ASSERT(Z.At(zone, NewYear2026 + 5 * 3600, 0, t) = Z.Ok); ASSERT(t.offsetSeconds = -14400); ASSERT(Z.NextChange(zone, 0, t) = Z.NoChange);
+  (* a day that begins at 01:00, and one that begins twice *)
+  ASSERT(DateTime.Date(2026, 3, 8, day)); Rule("CST5CDT,M3.2.0/0,M11.1.0/1", zone);
+  ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(Shows(t, "2026-03-08T01:00:00 CDT"));
+  ASSERT(DateTime.Date(2026, 11, 1, day)); ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(Shows(t, "2026-11-01T00:00:00 CDT"));
+  ASSERT(DateTime.Date(1950, 7, 1, day)); Rule(Copenhagen, zone); ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(Shows(t, "1950-07-01T00:00:00 CEST"));
+  Rule("AZaz+1", zone); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(Shows(t, "1969-12-31T23:00:00 AZaz"));
+  Rule("<+09>-9", zone); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(Shows(t, "1970-01-01T09:00:00 +09"));
+  Next("XXX3YYY,J1/0,300/0", NewYear2026 - 86400, 0, "2026-01-01T01:00:00 YYY");
+  ASSERT(Z.FromRule("CET-1CEST", zone) = Z.Unsupported);
+  Bad(""); Bad("UTC"); Bad("UT0"); Bad("CET-1 "); Bad("CET-25"); Bad("CET-1:60"); Bad("<CET-1"); Bad("<C_T>-1"); Bad("CET-1CEST,"); Bad("CET-1CEST,M3.5.0");
+  Bad("CET-1CEST,M13.5.0,M10.5.0"); Bad("CET-1CEST,M3.6.0,M10.5.0"); Bad("CET-1CEST,M3.0.0,M10.5.0"); Bad("CET-1CEST,M3.5.7,M10.5.0"); Bad("CET-1CEST,J0,M10.5.0");
+  Bad("CET-1CEST,J366,M10.5.0"); Bad("CET-1CEST,366,M10.5.0"); Bad("CET-1CEST,M3.5.0/168,M10.5.0"); Bad("CET-1CEST,M3.5.0,M10.5.0,"); Bad("CET--1"); Bad("CET-+1"); Bad("CET-001"); Bad(Copenhagen + "/1")
+END Rules;
+
+(* ---- Files ---- *)
+
+(* An abbreviation of any length. *)
+PROCEDURE Names(name: STRING);
+VAR f: B.File; zone: Z.Zone; t: Z.ZonedTime;
+BEGIN
+  B.Copenhagen(f, 2); f.name0 := name; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, -2000000000, 0, t) = Z.Ok); ASSERT(t.abbreviation = name);
+  ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CET")
+END Names;
+
+PROCEDURE Tables;
+VAR f: B.File; zone: Z.Zone; t: Z.ZonedTime; version: INTEGER;
+BEGIN
+  FOR version := 1 TO 4 DO
+    B.Copenhagen(f, version); ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok);
+    ASSERT(Z.At(zone, -2000000000, 0, t) = Z.Ok); ASSERT(Shows(t, "1906-08-16T21:17:00 CMT")); ASSERT(t.offsetSeconds = 3020);      (* before the first change: the first type *)
+    ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(Shows(t, "1970-01-01T01:00:00 CET"));
+    IF version = 1 THEN
+      ASSERT(Z.At(zone, 323830799, 0, t) = Z.Ok); ASSERT(Z.At(zone, 323830800, 0, t) = Z.NoRule);
+      ASSERT(Z.NextChange(zone, 0, t) = Z.NoRule); From(zone, "2026-07-01T12:00", Z.Later, Z.NoRule, "")
+    ELSE ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); ASSERT(Shows(t, "2026-03-29T03:00:00 CEST")) END
+  END;
+  B.Copenhagen(f, 2); f.rule := ""; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.NoRule);
+  f.count := 0; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CMT");
+  f.rule := Copenhagen; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CET");
+  f.rule := "CET-1CEST"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Unsupported);
+  f.types := 1; f.rule := "CMT-1"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CMT");      (* one type, as in UTC *)
+  B.Copenhagen(f, 2); f.count := 3; f.kind[1] := 2; f.when[1] := 0; f.kind[2] := 1; f.when[2] := 1000; f.rule := "CET-1"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok);
+  ASSERT(Z.At(zone, -1, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CET"); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CEST");
+  ASSERT(Z.At(zone, 999, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CEST"); ASSERT(Z.At(zone, 1000, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CET");
+  (* one change alone, 1900 years after the question, and no change left before the year 10000 *)
+  B.Copenhagen(f, 2); f.count := 1; f.rule := "CET-1"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.NextChange(zone, -62135596800, t) = Z.Ok);
+  ASSERT(t.seconds = -1000000000); Rule(Copenhagen, zone); ASSERT(Z.NextChange(zone, 253402300799 - 86400, t) = Z.NoChange);
+  Names("C!T"); Names("ABCDEFGHIJKLMNO"); Names("ABCDEFGHIJKLMNOP"); Names("ABCDEFGHIJKLMNOPQ"); Names("ABCDEFGHIJKLMNOPABCDEFGHIJKLMNOPQRS");
+  B.Copenhagen(f, 2); f.count := 0;
+  f.rule := "CET1"; f.name0 := "-00"; f.offset0 := 0; f.count := 1; f.kind[0] := 1; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Corrupt);    (* the rule says -1, the table +1 *)
+  f.rule := "CET-1"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, -2500000000, 0, t) = Z.Ok); ASSERT(t.offsetUnknown & (t.offsetSeconds = 0))
+END Tables;
+
+(* A later version than RFC 9636 knows, and bytes after the end: what we know is read, and nothing is guessed. *)
+PROCEDURE Later;
+VAR f: B.File; zone: Z.Zone; t: Z.ZonedTime;
+BEGIN
+  B.Copenhagen(f, 5); ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CEST");
+  f.tail := "more of it"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.Ok); ASSERT(t.abbreviation = "CEST");
+  f.rule := "CET-1CEST,new"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(Z.At(zone, 1774746000, 0, t) = Z.NoRule);
+  B.Copenhagen(f, 1); f.tail := "x"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok)
+END Later;
+
+(* A whole day that never was, as on 30 December 2011 in Samoa, and a time shown three times. *)
+PROCEDURE Oddities;
+VAR f: B.File; zone: Z.Zone; day: DateTime.CivilDate; t: Z.ZonedTime; o: DateTime.OffsetDateTime;
+BEGIN
+  B.Copenhagen(f, 2); f.rule := "CET-14"; f.offset0 := -36000; f.offset1 := 50400; f.count := 1; f.when[0] := 1325239200; f.kind[0] := 1;
+  ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(DateTime.Date(2011, 12, 30, day)); t.seconds := 77;
+  ASSERT(Z.StartOfDay(zone, day, t) = Z.Skipped); ASSERT(t.seconds = 77);
+  From(zone, "2011-12-30T09:00", Z.Reject, Z.Skipped, ""); From(zone, "2011-12-30T09:00", Z.AsCalendars, Z.Ok, "2011-12-31T09:00:00 CET");
+  From(zone, "2011-12-30T09:00", Z.Earlier, Z.Ok, "2011-12-29T09:00:00 CMT");
+  ASSERT(DateTime.Date(2011, 12, 31, day)); ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(t.seconds = 1325239200);
+  f.offset2 := 54000; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(t.seconds = 1325239200);      (* a clock further ahead makes it look earlier *)
+  (* from 12 hours behind UTC to 11, at midnight *)
+  B.Copenhagen(f, 2); f.offset0 := -43200; f.offset1 := -39600; f.count := 1; f.when[0] := 129600; f.kind[0] := 1; f.rule := "CET11"; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok);
+  ASSERT(DateTime.Date(1970, 1, 2, day)); ASSERT(Z.StartOfDay(zone, day, t) = Z.Ok); ASSERT(Shows(t, "1970-01-02T01:00:00 CET"));
+  B.Copenhagen(f, 2); f.offset0 := 7200; f.offset1 := 3600; f.offset2 := 0; f.count := 2; f.rule := "CEST0";
+  f.when[0] := 0; f.kind[0] := 1; f.when[1] := 1800; f.kind[1] := 2; ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok);
+  From(zone, "1970-01-01T01:15", Z.Reject, Z.Repeated, ""); From(zone, "1970-01-01T01:15", Z.Earlier, Z.Ok, "1970-01-01T01:15:00 CMT");
+  From(zone, "1970-01-01T01:15", Z.Later, Z.Ok, "1970-01-01T01:15:00 CEST");
+  B.Copenhagen(f, 2); ASSERT(Z.Load(B.Bytes(f), zone) = Z.Ok); ASSERT(Z.At(zone, -2000000000, 0, t) = Z.Ok); ASSERT(Z.ToOffset(t, o) = Z.PrecisionLoss)
+END Oddities;
+
+PROCEDURE Refuses(f: B.File; status: INTEGER);
+VAR zone, before: Z.Zone; t: Z.ZonedTime;
+BEGIN
+  Rule("KEEP0", before); zone := before; ASSERT(Z.Load(B.Bytes(f), zone) = status); ASSERT(Z.At(zone, 0, 0, t) = Z.Ok); ASSERT(t.abbreviation = "KEEP")
+END Refuses;
+
+PROCEDURE Damaged;
+VAR f, good: B.File; i: INTEGER;
+BEGIN
+  B.Copenhagen(good, 2); f := good; f.when[1] := f.when[0]; Refuses(f, Z.Corrupt); f := good; f.kind[0] := 3; Refuses(f, Z.Corrupt);
+  f := good; f.offset1 := -80000000H; Refuses(f, Z.Corrupt); f := good; f.name1At := 13; Refuses(f, Z.Corrupt); f := good; f.summer := 2; Refuses(f, Z.Corrupt);
+  f := good; f.name0 := "C T"; Refuses(f, Z.Corrupt); f := good; f.leaps := 1; Refuses(f, Z.Unsupported);
+  f := good; f.version := 1; Refuses(f, Z.Unsupported); f := good; f.rule := "nonsense"; Refuses(f, Z.Corrupt);
+  f := good; f.count := 1; f.kind[0] := 1; f.rule := "CET1"; f.when[0] := 253402300799; Refuses(f, Z.Corrupt); f.when[0] := -62135596800; Refuses(f, Z.Corrupt);
+  f := good; f.version := 53; f.count := 0; f.rule := "nonsense"; Refuses(f, Z.Unsupported);
+  FOR i := 0 TO 5 DO f := good; f.huge := i; Refuses(f, Z.Corrupt) END
+END Damaged;
+
+(* Every byte of a file with every bit turned, and every length: an answer or a status, and never a trap. *)
+PROCEDURE Hostile;
+VAR f: B.File; data, broken: BYTES; zone: Z.Zone; t: Z.ZonedTime; local: DateTime.LocalDateTime; i, bit, status, read: INTEGER;
+BEGIN
+  B.Copenhagen(f, 3); data := B.Bytes(f); Local("2026-03-29T02:30", local); read := 0;
+  FOR i := 0 TO LEN(data) - 1 DO
+    ASSERT(Z.Load(B.Cut(data, i), zone) # Z.Ok);
+    FOR bit := 0 TO 7 DO
+      broken := B.Flip(data, i, bit);
+      IF Z.Load(broken, zone) = Z.Ok THEN
+        INC(read); status := Z.At(zone, 0, 0, t); status := Z.At(zone, 253402300799, 0, t); status := Z.FromLocal(zone, local, Z.Later, t);
+        status := Z.NextChange(zone, -2500000000, t); status := Z.StartOfDay(zone, local.date, t)
+      END
+    END
+  END;
+  ASSERT(read > 100)
+END Hostile;
+
+PROCEDURE Descriptions;
+VAR i, k: INTEGER;
+BEGIN
+  ASSERT((Z.Ok = DateTime.Ok) & (Z.InvalidRange = DateTime.InvalidRange) & (Z.Syntax = DateTime.Syntax) & (Z.InvalidDate = DateTime.InvalidDate));
+  ASSERT((Z.Unsupported = DateTime.Unsupported) & (Z.PrecisionLoss = DateTime.PrecisionLoss) & (Z.Overflow = DateTime.Overflow));
+  FOR i := Z.Ok TO Z.NoChange DO
+    ASSERT(Z.Describe(i) # Z.Describe(-1)); FOR k := 0 TO i - 1 DO ASSERT(Z.Describe(k) # Z.Describe(i)) END
+  END
+END Descriptions;
+
+PROCEDURE Tests;
+BEGIN Exchanged; Choices; Edges; Rules; Tables; Later; Oddities; Damaged; Hostile; Descriptions; SystemTests.Run
+END Tests;
+
+PROCEDURE main(): INTEGER;
+VAR status: INTEGER;
+BEGIN
+  status := 0; IF Process.ArgumentCount() = 3 THEN status := SystemTests.Child() ELSE Tests END
+RETURN status
+END main;
+END Main.
